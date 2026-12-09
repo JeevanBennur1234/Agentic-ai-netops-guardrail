@@ -19,10 +19,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from netops_guardrail.netops_paths import NETOPS_HOME
+from netops_guardrail.verifier.safety_verifier import (
+    MUTATION_ACTIONS,
+    validate_intent_schema,
+)
 
 PROJECT_ROOT = NETOPS_HOME
 DEFAULT_APPROVAL_PATH = PROJECT_ROOT / "audit" / "human_approvals.json"
 DEFAULT_MAX_TELEMETRY_AGE_SECONDS = 30
+ALLOWLISTED_APPROVAL_ACTIONS = MUTATION_ACTIONS
 
 
 class ApprovalError(ValueError):
@@ -46,6 +51,13 @@ def _canonical(value):
 
 def _sha256(value):
     return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def compute_evidence_hash(incident_context: dict | None) -> str | None:
+    """Compute canonical sha256 hash of incident evidence dictionary."""
+    if not incident_context or not isinstance(incident_context, dict):
+        return None
+    return _sha256(incident_context)
 
 
 def topology_fingerprint(telemetry):
@@ -84,24 +96,23 @@ def topology_fingerprint(telemetry):
                     "state": str(details.get("state", "UNKNOWN")).upper(),
                     "link_down": bool(details.get("link_down", False)),
                     "admin_down": bool(details.get("admin_down", False)),
-                    "reason": str(details.get("reason", "UNKNOWN")).upper(),
+                    # Event provenance is not forwarding state.
                 }
                 for port, details in sorted(port_status.items(), key=lambda item: str(item[0]))
                 if isinstance(details, dict)
             },
         }
 
-    links = []
+    # LLDP reports directed observations of a physical link. A reverse
+    # observation appearing or disappearing is not a physical topology change.
+    links = set()
     for link in telemetry.get("links") or []:
         if not isinstance(link, dict):
             continue
-        links.append({
-            "src_switch": str(link.get("src_switch", "")),
-            "src_port": str(link.get("src_port", "")),
-            "dst_switch": str(link.get("dst_switch", "")),
-            "dst_port": str(link.get("dst_port", "")),
-        })
-    links.sort(key=lambda item: tuple(item.values()))
+        left = (str(link.get("src_switch", "")), str(link.get("src_port", "")))
+        right = (str(link.get("dst_switch", "")), str(link.get("dst_port", "")))
+        links.add(tuple(sorted((left, right))))
+    links = sorted(links)
 
     if not switches:
         raise ApprovalError("No switch topology is available; cannot approve remediation")
@@ -139,12 +150,15 @@ class HumanApprovalStore:
                     fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
-    def proposal_fingerprint(intent, verifier_result, topology_fp):
-        return _sha256({
+    def proposal_fingerprint(intent, verifier_result, topology_fp, evidence_hash=None):
+        payload = {
             "intent": intent,
             "verifier_result": verifier_result,
             "topology_fingerprint": topology_fp,
-        })
+        }
+        if evidence_hash is not None:
+            payload["evidence_hash"] = evidence_hash
+        return _sha256(payload)
 
     def _read(self):
         if not self.path.exists():
@@ -174,25 +188,34 @@ class HumanApprovalStore:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
 
-    def create_proposal(self, intent, verifier_result, telemetry_path, requested_by="agent"):
-        if not isinstance(intent, dict) or intent.get("action") != "block":
-            raise ApprovalError("Only a validated block proposal requires this human approval workflow")
+    def create_proposal(
+        self, intent, verifier_result, telemetry_path, requested_by="agent", execution_allowed=True, incident_context=None
+    ):
+        if not isinstance(intent, dict) or intent.get("action") not in ALLOWLISTED_APPROVAL_ACTIONS:
+            raise ApprovalError("Only a validated block proposal or allowlisted remediation action requires this human approval workflow")
+        topology_fp = topology_fingerprint_from_path(telemetry_path)
+        valid, schema_err = validate_intent_schema(intent)
+        if not valid:
+            raise ApprovalError(f"Invalid intent schema: {schema_err}")
         if not isinstance(verifier_result, dict) or verifier_result.get("safe") is not True:
             raise ApprovalError("Unsafe or missing verifier result cannot be sent for approval")
-        topology_fp = topology_fingerprint_from_path(telemetry_path)
         now = _utc_now()
         proposal_id = uuid.uuid4().hex
-        fingerprint = self.proposal_fingerprint(intent, verifier_result, topology_fp)
+        evidence_hash = compute_evidence_hash(incident_context)
+        fingerprint = self.proposal_fingerprint(intent, verifier_result, topology_fp, evidence_hash=evidence_hash)
         proposal = {
             "proposal_id": proposal_id,
             "status": "pending",
             "created_at": now.isoformat(),
             "expires_at": (now + timedelta(seconds=self.ttl_seconds)).isoformat(),
             "requested_by": str(requested_by)[:128],
+            "execution_allowed": bool(execution_allowed),
             "intent": copy.deepcopy(intent),
             "verifier_result": copy.deepcopy(verifier_result),
             "topology_fingerprint": topology_fp,
             "proposal_fingerprint": fingerprint,
+            "evidence_hash": evidence_hash,
+            "incident_context": copy.deepcopy(incident_context) if incident_context else None,
             "decision": None,
             "consumed_at": None,
         }
@@ -200,7 +223,8 @@ class HumanApprovalStore:
             proposals = self._read()
             for existing in proposals:
                 if (existing.get("status") == "pending"
-                        and existing.get("proposal_fingerprint") == fingerprint):
+                        and existing.get("proposal_fingerprint") == fingerprint
+                        and bool(existing.get("execution_allowed", True)) == bool(execution_allowed)):
                     if not self._is_expired(existing):
                         return copy.deepcopy(existing)
                     existing["status"] = "expired"
@@ -268,7 +292,7 @@ class HumanApprovalStore:
                 return copy.deepcopy(proposal)
         raise ApprovalError("Proposal not found")
 
-    def validate_approved(self, proposal_id, intent, verifier_result, telemetry_path):
+    def validate_approved(self, proposal_id, intent, verifier_result, telemetry_path, incident_context=None):
         with self._exclusive_lock():
             proposal = next(
                 (p for p in self._read() if p.get("proposal_id") == proposal_id), None
@@ -277,17 +301,35 @@ class HumanApprovalStore:
             raise ApprovalError("Human approval not found")
         if proposal.get("status") != "approved":
             raise ApprovalError(f"Human approval is not usable (status={proposal.get('status')})")
+        if proposal.get("execution_allowed", True) is False or proposal.get("requested_by") == "presentation-demo":
+            raise ApprovalError("This proposal is review-only; network execution is disabled")
         if self._is_expired(proposal):
             raise ApprovalError("Human approval expired; a fresh review is required")
+
+        # Evidence binding check
+        expected_ev_hash = proposal.get("evidence_hash")
+        if expected_ev_hash:
+            ctx = incident_context if incident_context is not None else proposal.get("incident_context")
+            current_ev_hash = compute_evidence_hash(ctx)
+            if current_ev_hash != expected_ev_hash:
+                raise ApprovalError("Incident evidence changed or was tampered with after approval; refusing execution")
+
         current_topology_fp = topology_fingerprint_from_path(telemetry_path)
-        current_fp = self.proposal_fingerprint(intent, verifier_result, current_topology_fp)
+        current_fp = self.proposal_fingerprint(intent, verifier_result, current_topology_fp, evidence_hash=expected_ev_hash)
         if current_fp != proposal.get("proposal_fingerprint"):
-            raise ApprovalError("Proposal, verifier result, or topology changed after approval")
+            approved_topology = proposal.get("topology_fingerprint")
+            if approved_topology and approved_topology != current_topology_fp:
+                raise ApprovalError("Network topology changed after approval; review a fresh proposal")
+            if proposal.get("intent") != intent:
+                raise ApprovalError("Proposed action or target changed after approval; refusing execution")
+            if proposal.get("verifier_result") != verifier_result:
+                raise ApprovalError("Safety verifier result changed after approval; review a fresh proposal")
+            raise ApprovalError("Proposal fingerprint mismatch; approval cannot be reused")
         if not proposal.get("decision", {}).get("approver_id"):
             raise ApprovalError("Approval identity missing; refusing execution")
         return copy.deepcopy(proposal)
 
-    def consume_approval(self, proposal_id, intent, verifier_result, telemetry_path):
+    def consume_approval(self, proposal_id, intent, verifier_result, telemetry_path, incident_context=None):
         """Atomically validate and mark an approved proposal as consumed exactly once."""
         with self._exclusive_lock():
             proposals = self._read()
@@ -296,12 +338,23 @@ class HumanApprovalStore:
                 raise ApprovalError("Human approval not found")
             if proposal.get("status") != "approved":
                 raise ApprovalError(f"Human approval is not usable (status={proposal.get('status')})")
+            if proposal.get("execution_allowed", True) is False or proposal.get("requested_by") == "presentation-demo":
+                raise ApprovalError("This proposal is review-only; network execution is disabled")
             if self._is_expired(proposal):
                 proposal["status"] = "expired"
                 self._write(proposals)
                 raise ApprovalError("Human approval expired; a fresh review is required")
+
+            # Evidence binding check
+            expected_ev_hash = proposal.get("evidence_hash")
+            if expected_ev_hash:
+                ctx = incident_context if incident_context is not None else proposal.get("incident_context")
+                current_ev_hash = compute_evidence_hash(ctx)
+                if current_ev_hash != expected_ev_hash:
+                    raise ApprovalError("Incident evidence changed or was tampered with after approval; refusing execution")
+
             current_topology_fp = topology_fingerprint_from_path(telemetry_path)
-            current_fp = self.proposal_fingerprint(intent, verifier_result, current_topology_fp)
+            current_fp = self.proposal_fingerprint(intent, verifier_result, current_topology_fp, evidence_hash=expected_ev_hash)
             if current_fp != proposal.get("proposal_fingerprint"):
                 raise ApprovalError("Proposal, verifier result, or topology changed after approval")
             if not proposal.get("decision", {}).get("approver_id"):

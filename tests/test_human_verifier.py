@@ -1,5 +1,7 @@
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -78,6 +80,34 @@ def test_human_approval_is_bound_and_single_use(tmp_path):
         store.consume_approval(
             proposal["proposal_id"], proposal["intent"], proposal["verifier_result"], telemetry_path
         )
+
+
+def test_review_only_approval_cannot_be_validated_or_consumed(tmp_path):
+    telemetry_path = write_telemetry(tmp_path / "telemetry.json")
+    store = HumanApprovalStore(tmp_path / "approvals.json")
+    proposal = store.create_proposal(
+        intent={
+            "action": "block",
+            "target_switch": "1",
+            "from_port": "3",
+            "reason": "review-only demonstration",
+        },
+        verifier_result={"safe": True, "checks": ["PASS: test fixture"]},
+        telemetry_path=telemetry_path,
+        requested_by="unit-test",
+        execution_allowed=False,
+    )
+    approve(store, proposal)
+
+    with pytest.raises(ApprovalError, match="review-only"):
+        store.validate_approved(
+            proposal["proposal_id"], proposal["intent"], proposal["verifier_result"], telemetry_path
+        )
+    with pytest.raises(ApprovalError, match="review-only"):
+        store.consume_approval(
+            proposal["proposal_id"], proposal["intent"], proposal["verifier_result"], telemetry_path
+        )
+    assert store.get_proposal(proposal["proposal_id"])["status"] == "approved"
 
 
 def test_human_approval_rejects_tampered_intent(tmp_path):
@@ -373,3 +403,69 @@ def test_executor_requires_live_connectivity_checker_by_default_after_human_appr
     assert "connectivity checker is required" in result["error"]
     assert commands == []
     assert store.get_proposal(proposal["proposal_id"])["status"] == "approved"
+
+def test_controller_populates_initial_physical_port_status_from_port_desc():
+    pytest.importorskip("ryu")
+    pytest.importorskip(
+        "ryu.base.app_manager",
+        exc_type=ImportError,
+        reason="Ryu controller runtime dependencies are not importable",
+    )
+    from netops_guardrail.controller.telemetry_controller import TelemetryController
+
+    app = TelemetryController.__new__(TelemetryController)
+    app.telemetry = {"switches": {}}
+    app._write_telemetry = Mock()
+    ofproto = SimpleNamespace(OFPPC_PORT_DOWN=1, OFPPS_LINK_DOWN=1)
+    datapath = SimpleNamespace(id=4, ofproto=ofproto)
+    body = [
+        SimpleNamespace(port_no=1, config=0, state=0),
+        SimpleNamespace(port_no=4, config=0, state=0),
+        SimpleNamespace(port_no=5, config=1, state=0),
+        SimpleNamespace(port_no=6, config=0, state=1),
+        SimpleNamespace(port_no=4294967294, config=0, state=0),
+    ]
+
+    app.port_desc_stats_reply_handler(
+        SimpleNamespace(msg=SimpleNamespace(datapath=datapath, body=body))
+    )
+
+    statuses = app.telemetry["switches"]["4"]["port_status"]
+    assert statuses["1"]["state"] == "UP"
+    assert statuses["4"]["state"] == "UP"
+    assert statuses["5"]["state"] == "DOWN"
+    assert statuses["5"]["admin_down"] is True
+    assert statuses["6"]["state"] == "DOWN"
+    assert statuses["6"]["link_down"] is True
+    assert "4294967294" not in statuses
+    app._write_telemetry.assert_called_once()
+
+
+def test_approval_survives_port_description_refresh(tmp_path):
+    path = tmp_path / "telemetry.json"
+    data = telemetry_fixture()
+    status = {"state": "UP", "link_down": False, "admin_down": False, "reason": "MODIFY"}
+    data["switches"]["1"]["port_status"] = {"3": status}
+    write_telemetry(path, data)
+    store = HumanApprovalStore(tmp_path / "approvals.json")
+    proposal = make_pending(store, str(path))
+    approve(store, proposal)
+    status["reason"] = "PORT_DESC"
+    write_telemetry(path, data)
+    args = (proposal["proposal_id"], proposal["intent"], proposal["verifier_result"], str(path))
+    store.validate_approved(*args)
+    store.consume_approval(*args)
+
+
+def test_topology_fingerprint_ignores_reverse_lldp_observation():
+    from datetime import datetime, timezone
+
+    from netops_guardrail.controller.human_verifier import topology_fingerprint
+    telemetry = {"updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "switches": {"1": {"ports": {"2": {}}}, "2": {"ports": {"1": {}}}},
+        "links": [{"src_switch": "1", "src_port": "2", "dst_switch": "2", "dst_port": "1"}]}
+    original = topology_fingerprint(telemetry)
+    telemetry["links"].append({"src_switch": "2", "src_port": "1", "dst_switch": "1", "dst_port": "2"})
+    assert topology_fingerprint(telemetry) == original
+    telemetry["links"] = []
+    assert topology_fingerprint(telemetry) != original
