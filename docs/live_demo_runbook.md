@@ -13,6 +13,8 @@ This demo covers the web dashboard, live Mininet/OVS telemetry, a verifier-appro
 The active-trunk failover has now passed five 90-second Mininet + OVS + Ryu trials using OpenFlow 1.3 administrative port-down. Show the recorded evidence and state the qualification: this is emulated STP failover, not a physical cable-unplug or AI-driven remediation test.
 
 ## 0. Pre-flight
+
+On 2026-12-09, stale s1-s4 OVS bridges were present with their physical lab interfaces absent, no controller on port 6653, and no active Mininet topology observed. Do not start a new topology until the lab owner has safely resolved those orphaned bridges. No fresh Phase C live results were collected. See [validation checkpoint](PHASE_C_VALIDATION_20261209.md).
 Use WSL Ubuntu-22.04. Project root: $NETOPS_HOME
 
 ~~~bash
@@ -120,7 +122,7 @@ $VIRTUAL_ENV/bin/pytest -q
 $VIRTUAL_ENV/bin/python experiments/evaluate_guardrail_cases.py
 cat experiments/results/recommended_evaluation_20261027.md
 ~~~
-Latest verified local baseline: 176 tests passed. The Qwen structured-output run passed strict JSON and schema validation for 30/30 defined synthetic scenarios with 0 fallbacks; 2 unsafe mutating proposals were blocked by the independent guardrail and 0 passed. This is synthetic evaluation, not general AI accuracy or live OVS execution. The 30 executor transactions in the older evaluation use an in-memory fake OVS runner and are not live OVS changes.
+Latest verified local software baseline (2026-12-09): 365 tests passed. The Qwen structured-output run passed strict JSON and schema validation for 30/30 defined synthetic scenarios with 0 fallbacks; 2 unsafe mutating proposals were blocked by the independent guardrail and 0 passed. This is synthetic evaluation, not general AI accuracy or live OVS execution. The 30 executor transactions in the older evaluation use an in-memory fake OVS runner and are not live OVS changes.
 
 To show the known limitation without injecting another live failure:
 ~~~bash
@@ -136,7 +138,7 @@ cat experiments/results/link_down_diagnostic_20261027.md
 6. State active-link failover limitation and next experiment - 1 minute.
 
 Suggested wording:
-"The AI proposes a network action but does not directly control the network. The automated verifier checks it against the observed forwarding topology. A human can approve, reject, or request changes. The executor has independent safety checks and needs a genuine connectivity checker before live block execution. We tested safe standby-trunk remediation and unsafe-action rejection in Mininet, and 155 automated tests currently pass. Active-link failover after the tested interface-down event is still unresolved, so we are not claiming that it works."
+"The AI proposes a network action but does not directly control the network. The automated verifier checks it against the observed forwarding topology. A human can approve, reject, or request changes. The executor has independent safety checks and needs a genuine connectivity checker before live block execution. We tested safe standby-trunk remediation and unsafe-action rejection in Mininet, and 365 automated tests passed locally on 2026-12-09. Five historical active-trunk failover trials recovered in 9.042-10.131 seconds in the emulated lab; the fresh Phase C three-scenario live rerun remains pending."
 
 ## If something fails
 - Ryu not listening: start it in Terminal A and wait for startup.

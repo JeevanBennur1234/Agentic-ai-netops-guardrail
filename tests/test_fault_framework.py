@@ -21,6 +21,7 @@ def test_registry_contains_existing_and_phase2_faults():
         "redundant_trunk_restored",
         "standby_forwarding_anomaly",
         "flow_rule_drift",
+        "flow_blackhole",
         "link_flapping",
         "mac_flooding",
         "trunk_down",
@@ -33,7 +34,7 @@ def test_registry_contains_existing_and_phase2_faults():
 
 def test_registry_metadata_is_serializable_and_complete():
     records = list_faults()
-    assert len(records) == 6
+    assert len(records) == 7
     required = {
         "name",
         "display_name",
@@ -66,6 +67,12 @@ def test_fault_contract_is_implemented_by_registered_faults():
 
 def test_issue1_detector_recognizes_restored_redundant_trunk():
     telemetry = load_fixture("issue1_redundant_trunk_restored.json")
+    now = datetime.now(timezone.utc)
+    telemetry["updated_at_utc"] = now.isoformat()
+    telemetry["link_events"] = [{
+        "timestamp_utc": now.isoformat(), "event": "ADD",
+        "src_switch": "1", "src_port": "3", "dst_switch": "2", "dst_port": "2",
+    }]
     result = get_fault("redundant_trunk_restored").detector(telemetry)
     assert result["detected"] is True
     assert result["prerequisites"]["primary_trunk_forwarding"] is True
@@ -116,12 +123,19 @@ def test_issue1_injector_runs_only_the_existing_reset_commands():
         calls.append(command)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    result = fault.injector({"run_command": fake_run, "target": {
+    target = {
         "kind": "restorable_link", "endpoints": [
             {"bridge": "s3", "port_id": "4", "interface": "s3-eth4"},
             {"bridge": "s4", "port_id": "2", "interface": "s4-eth2"},
         ]
-    }})
+    }
+    rejected = fault.injector({"run_command": fake_run, "target": target})
+    assert rejected["success"] is False
+    assert rejected["network_mutation_attempted"] is False
+    assert calls == []
+    target["endpoints"][0].update(stp_state="FORWARD", port_state="UP")
+    target["endpoints"][1].update(stp_state="BLOCK", port_state="DOWN")
+    result = fault.injector({"run_command": fake_run, "target": target})
     assert result["success"] is True
     assert result["network_mutation_attempted"] is True
     assert len(calls) == 4
@@ -170,6 +184,7 @@ def test_fault_registry_endpoint_uses_chaos_bearer_authentication(tmp_path, monk
         "redundant_trunk_restored",
         "standby_forwarding_anomaly",
         "flow_rule_drift",
+        "flow_blackhole",
         "link_flapping",
         "mac_flooding",
         "trunk_down",

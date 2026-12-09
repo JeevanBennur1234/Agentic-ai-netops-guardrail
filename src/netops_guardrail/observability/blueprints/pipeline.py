@@ -19,9 +19,68 @@ from netops_guardrail.controller.pipeline_run import (
     get_preflight_status,
 )
 from netops_guardrail.faults.registry import get_fault
+from netops_guardrail.faults.targets import MARKER_COOKIE
 from netops_guardrail.observability.blueprints.auth import authenticated_approver
 
 pipeline_bp = Blueprint("pipeline", __name__)
+
+
+def _flow_drift_removal_evidence(detection):
+    """Normalize one exact reserved marker flow for the existing remove_flow guardrail."""
+    if not isinstance(detection, dict):
+        return []
+    matched_flows = detection.get("matched_flows")
+    if not isinstance(matched_flows, list):
+        return []
+
+    candidates = []
+    for flow in matched_flows:
+        if not isinstance(flow, dict):
+            continue
+        try:
+            cookie = int(str(flow.get("cookie", "")), 0)
+            priority = int(str(flow.get("priority", "")))
+        except (TypeError, ValueError):
+            continue
+        if cookie != MARKER_COOKIE or priority != 65000:
+            continue
+
+        raw_match = flow.get("match")
+        ofp_match = raw_match.get("OFPMatch") if isinstance(raw_match, dict) else None
+        oxm_fields = ofp_match.get("oxm_fields") if isinstance(ofp_match, dict) else None
+        if not isinstance(oxm_fields, list) or not oxm_fields:
+            continue
+
+        normalized_match = {}
+        valid = True
+        for field_entry in oxm_fields:
+            oxm = field_entry.get("OXMTlv") if isinstance(field_entry, dict) else None
+            if not isinstance(oxm, dict) or oxm.get("mask") is not None:
+                valid = False
+                break
+            if oxm.get("field") != "eth_type":
+                valid = False
+                break
+            try:
+                eth_type = int(str(oxm.get("value", "")), 0)
+            except (TypeError, ValueError):
+                continue
+            if eth_type != 0x88B5:
+                valid = False
+                break
+            normalized_match["eth_type"] = "0x88b5"
+
+        switch_id = str(flow.get("switch_id", "")).strip()
+        if valid and switch_id and normalized_match == {"eth_type": "0x88b5"}:
+            candidates.append({
+                "switch_id": switch_id,
+                "cookie": f"0x{cookie:x}",
+                "priority": priority,
+                "match": normalized_match,
+            })
+
+    # Multiple candidates are ambiguous; fail closed rather than let the model choose.
+    return candidates if len(candidates) == 1 else []
 
 
 def _get_manager() -> PipelineRunManager:
@@ -66,7 +125,7 @@ def _advance_pipeline_after_injection(fault_id, manager, collector):
         return run, {"error": message}, code
 
     fault = get_fault(fault_id)
-    deadline = time.time() + (14.0 if fault_id in {"trunk_down", "link_flapping"} else 6.0)
+    deadline = time.time() + (55.0 if fault_id in {"redundant_trunk_restored", "link_flapping"} else 14.0 if fault_id in {"trunk_down", "link_flapping"} else 6.0)
     telemetry = None
     detection = None
     parsed = None
@@ -106,16 +165,42 @@ def _advance_pipeline_after_injection(fault_id, manager, collector):
                 if isinstance(det, dict) and det.get("detected") is True:
                     # In live STP networks, allow alternate trunk convergence before evaluating graph safety
                     if fault_id == "trunk_down":
-                        s1_stp = (telemetry.get("switches", {}).get("1", {}).get("stp_port_states", {}) or {})
-                        s2_stp = (telemetry.get("switches", {}).get("2", {}).get("stp_port_states", {}) or {})
-                        if not s1_stp or (s1_stp.get("3") == "FORWARD" and s2_stp.get("2") == "FORWARD"):
+                        # Failover is converged when every currently discovered
+                        # inter-switch link is forwarding; no switch/port IDs are assumed.
+                        links_now = telemetry.get("links") or []
+                        all_forward = bool(links_now)
+                        for link in links_now:
+                            for side in ("src", "dst"):
+                                sw = str(link.get(f"{side}_switch", ""))
+                                port = str(link.get(f"{side}_port", ""))
+                                state = str((telemetry.get("switches", {}).get(sw, {}).get("stp_port_states") or {}).get(port, "UNKNOWN")).upper()
+                                all_forward = all_forward and state == "FORWARD"
+                        if all_forward:
                             detection = det
                             break
                     elif fault_id == "link_flapping":
-                        s1_stp = (telemetry.get("switches", {}).get("1", {}).get("stp_port_states", {}) or {})
-                        if not s1_stp or s1_stp.get("2") == "FORWARD":
-                            detection = det
-                            break
+                        target = run.get_stage("fault_injected").evidence.get("resolved_target") or {}
+                        endpoint = target.get("endpoint") or {}
+                        switch = telemetry.get("switches", {}).get(str(endpoint.get("switch_id")), {})
+                        port = str(endpoint.get("port_id", ""))
+                        status = (switch.get("port_status") or {}).get(port, {})
+                        stp_state = (switch.get("stp_port_states") or {}).get(port, "UNKNOWN")
+                        if str(status.get("state", "")).upper() == "UP" and str(stp_state).upper() == "FORWARD":
+                            import networkx as nx
+                            forwarding = nx.Graph()
+                            switches = telemetry.get("switches", {})
+                            forwarding.add_nodes_from(switches)
+                            for link in telemetry.get("links", []):
+                                a, b = str(link.get("src_switch")), str(link.get("dst_switch"))
+                                ap, bp = str(link.get("src_port")), str(link.get("dst_port"))
+                                if a in switches and b in switches and all(
+                                    switches[n].get("stp_port_states", {}).get(p) == "FORWARD"
+                                    for n, p in ((a, ap), (b, bp))
+                                ):
+                                    forwarding.add_edge(a, b)
+                            if forwarding and nx.is_connected(forwarding) and nx.is_tree(forwarding):
+                                detection = det
+                                break
                     else:
                         detection = det
                         break
@@ -163,6 +248,11 @@ def _advance_pipeline_after_injection(fault_id, manager, collector):
         "source": "lab_injected_live",
         "evidence_id": evidence_id,
         "evidence": detection,
+        "drift_evidence": (
+            detection.get("matched_flows", []) if fault_id == "flow_blackhole"
+            else _flow_drift_removal_evidence(detection) if fault_id == "flow_drift"
+            else []
+        ),
         "observed_at_utc": datetime.now(timezone.utc).isoformat(),
     }
     try:
@@ -222,13 +312,13 @@ def _advance_pipeline_after_injection(fault_id, manager, collector):
                 },
             )
             run.status = "RECOMMENDATION_ONLY_PENDING_ACK"
-        elif action != "block" or not isinstance(human_approval, dict):
+        elif action not in {"block", "disable_port", "remove_flow"} or not isinstance(human_approval, dict):
             metadata = intent.get("_agent_metadata") or {}
             detail = (
                 "AI returned action=" + repr(action) +
                 "; model_status=" + str(metadata.get("status", "unknown")) +
                 "; model_invoked=" + str(metadata.get("model_invoked", "unknown")) +
-                ". No verified human-reviewable block proposal was created."
+                ". No verified human-reviewable mutation proposal was created."
             )
             return fail(
                 "awaiting_approval",
@@ -364,6 +454,9 @@ def api_pipeline_restore():
             context = {key: value for key, value in payload["context"].items()
                        if key not in {"telemetry", "telemetry_path", "target", "run_command"}}
     context["telemetry_path"] = collector.telemetry_path
+    context["connectivity_checker"] = current_app.config.get(
+        "NETOPS_CONNECTIVITY_CHECKER_OVERRIDE", _get_connectivity_checker()
+    )
     if "NETOPS_RUN_COMMAND_OVERRIDE" in current_app.config:
         context["run_command"] = current_app.config["NETOPS_RUN_COMMAND_OVERRIDE"]
     if "NETOPS_APPROVAL_STORE" in current_app.config:
@@ -433,6 +526,11 @@ def api_pipeline_inject():
 
             # 3. Execute guarded injection
             context = {"telemetry_path": telemetry_path}
+            if fault_id == "flow_blackhole":
+                host_pair = payload.get("host_pair")
+                if not isinstance(host_pair, dict):
+                    return jsonify({"error": "flow_blackhole requires host_pair with live Mininet src_ip and dst_ip values."}), 400
+                context["host_pair"] = host_pair
             if "NETOPS_RUN_COMMAND_OVERRIDE" in current_app.config:
                 context["run_command"] = current_app.config["NETOPS_RUN_COMMAND_OVERRIDE"]
             if "NETOPS_MAC_FLOOD_GENERATOR" in current_app.config:

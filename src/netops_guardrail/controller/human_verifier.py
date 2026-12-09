@@ -96,24 +96,23 @@ def topology_fingerprint(telemetry):
                     "state": str(details.get("state", "UNKNOWN")).upper(),
                     "link_down": bool(details.get("link_down", False)),
                     "admin_down": bool(details.get("admin_down", False)),
-                    "reason": str(details.get("reason", "UNKNOWN")).upper(),
+                    # Event provenance is not forwarding state.
                 }
                 for port, details in sorted(port_status.items(), key=lambda item: str(item[0]))
                 if isinstance(details, dict)
             },
         }
 
-    links = []
+    # LLDP reports directed observations of a physical link. A reverse
+    # observation appearing or disappearing is not a physical topology change.
+    links = set()
     for link in telemetry.get("links") or []:
         if not isinstance(link, dict):
             continue
-        links.append({
-            "src_switch": str(link.get("src_switch", "")),
-            "src_port": str(link.get("src_port", "")),
-            "dst_switch": str(link.get("dst_switch", "")),
-            "dst_port": str(link.get("dst_port", "")),
-        })
-    links.sort(key=lambda item: tuple(item.values()))
+        left = (str(link.get("src_switch", "")), str(link.get("src_port", "")))
+        right = (str(link.get("dst_switch", "")), str(link.get("dst_port", "")))
+        links.add(tuple(sorted((left, right))))
+    links = sorted(links)
 
     if not switches:
         raise ApprovalError("No switch topology is available; cannot approve remediation")
@@ -318,7 +317,14 @@ class HumanApprovalStore:
         current_topology_fp = topology_fingerprint_from_path(telemetry_path)
         current_fp = self.proposal_fingerprint(intent, verifier_result, current_topology_fp, evidence_hash=expected_ev_hash)
         if current_fp != proposal.get("proposal_fingerprint"):
-            raise ApprovalError("Proposal, verifier result, or topology changed after approval")
+            approved_topology = proposal.get("topology_fingerprint")
+            if approved_topology and approved_topology != current_topology_fp:
+                raise ApprovalError("Network topology changed after approval; review a fresh proposal")
+            if proposal.get("intent") != intent:
+                raise ApprovalError("Proposed action or target changed after approval; refusing execution")
+            if proposal.get("verifier_result") != verifier_result:
+                raise ApprovalError("Safety verifier result changed after approval; review a fresh proposal")
+            raise ApprovalError("Proposal fingerprint mismatch; approval cannot be reused")
         if not proposal.get("decision", {}).get("approver_id"):
             raise ApprovalError("Approval identity missing; refusing execution")
         return copy.deepcopy(proposal)

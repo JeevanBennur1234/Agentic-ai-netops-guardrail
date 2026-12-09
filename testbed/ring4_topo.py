@@ -20,6 +20,7 @@ for _p in (_curr_dir, _proj_root, _src_dir):
         sys.path.insert(0, _p)
 
 from mininet.topo import Topo
+
 try:
     from netops_guardrail.testbed.redundant_topo import RedundantTopo
 except ImportError:
@@ -87,10 +88,10 @@ topos = {
 }
 
 if __name__ == "__main__":
-    from mininet.net import Mininet
-    from mininet.node import RemoteController, OVSKernelSwitch
     from mininet.cli import CLI
     from mininet.log import setLogLevel
+    from mininet.net import Mininet
+    from mininet.node import OVSKernelSwitch, RemoteController
 
     setLogLevel("info")
     topo_name = os.environ.get("NETOPS_TOPOLOGY", "ring4")

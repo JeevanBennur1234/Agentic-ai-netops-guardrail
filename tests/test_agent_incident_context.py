@@ -87,10 +87,13 @@ def test_incident_context_produces_structured_ai_proposal(monkeypatch, tmp_path)
         "expected_from_port": "3",
         "affected_link": {"endpoint_a": "s1-p3", "endpoint_b": "s2-p2"},
     }
+    rejected = agent.propose_remediation(str(path), incident_context=context)
+    assert rejected["action"] == "no_action"
+    context["evidence"] = {"standby_states": {"s1-p3": "FORWARD", "s2-p2": "BLOCK"}}
     result = agent.propose_remediation(str(path), incident_context=context)
     assert result["action"] == "block"
-    assert result["target_switch"] == "1"
-    assert result["from_port"] == "3"
+    assert result["target_switch"] == "2"
+    assert result["from_port"] == "2"
     assert "expected_target_switch" not in captured["payload"]["prompt"]
 
 

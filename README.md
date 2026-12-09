@@ -114,7 +114,9 @@ See the [`docs/`](docs/) directory for architecture, setup, live demo instructio
 
 ## Current evidence and claims
 
-Latest local regression run: **176 tests passed**.
+Latest local regression run (2026-12-09, Phase C working tree): **365 tests passed**; Ruff clean. This is automated software validation, not a fresh live-lab result.
+
+Phase C implements telemetry-derived host-pair blackhole, active-link flapping, and restored-standby-trunk scenarios. The dashboard path separates deterministic detection, AI intent, graph safety, authenticated approval, execution and connectivity verification. The fresh three-scenario live rerun is **pending**: preflight found stale ring4 bridges with missing interfaces and no running controller; cleanup was not performed. See [the December validation checkpoint](docs/PHASE_C_VALIDATION_20261209.md) for evidence and remaining work.
 
 ### Supported claims (with qualifications)
 - A local AI intent proposer is integrated with a separate topology-aware safety gate.

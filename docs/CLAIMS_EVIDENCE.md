@@ -1,6 +1,6 @@
 # Claims-to-Evidence Matrix
 
-Date: 2026-11-13
+Original date: 2026-11-13; validation update: 2026-12-09
 Branch at review: `p2/experimental-evidence`
 HEAD recorded in the five failover artifacts: `c6831e2a86da7fccb81b9c03c9ffed3ad7144135`
 Important: the tested controller and failover-harness changes were present in the local working tree but were **uncommitted**. The artifact commit hash identifies HEAD, not a clean snapshot of every tested file. Preserve the JSON artifacts and corresponding local diff together.
@@ -14,7 +14,7 @@ Important: the tested controller and failover-harness changes were present in th
 
 ## Current project status
 
-The project is a research prototype for AI-assisted NetOps with a separated intent proposer, deterministic topology safety gate, human approval workflow, constrained executor, post-check/rollback path, audit trail, and observability. The current full test suite passes **176 tests**. The strongest recent P2 result is five successful 90-second active-trunk failover trials in Mininet + OVS + Ryu.
+The project is a research prototype for AI-assisted NetOps with a separated intent proposer, deterministic topology safety gate, human approval workflow, constrained executor, post-check/rollback path, audit trail, and observability. The 2026-12-09 local Phase C regression suite passes **365 tests**; this is not a live network validation. The strongest recent P2 result is five successful 90-second active-trunk failover trials in Mininet + OVS + Ryu.
 
 ## Claims supported by current evidence
 
@@ -28,7 +28,7 @@ The project is a research prototype for AI-assisted NetOps with a separated inte
 | Five 90-second active-trunk failover trials passed in the Mininet + OVS + Ryu testbed. | `experiments/results/2026-11-13_live_active_failover_trial_02.json`, `_03.json`, `_06.json`, `_07.json`, `_08.json` | LIVE (emulated lab) | All five began at 0% baseline loss, recovered over the alternate STP path, completed 90 seconds of observation, and recorded zero post-recovery packet-loss samples. Fault injection was OpenFlow 1.3 administrative port-down, not physical cable unplug. |
 | The five successful failover trials recovered in 9.042–10.131 seconds. | The five JSON artifacts listed above and `experiments/results/2026-11-13_live_active_failover_summary.json` | LIVE (emulated lab) | Median 9.048 seconds; n=5. This is a small lab sample, not a production SLA or general performance guarantee. |
 | Qwen structured-output evaluation returned valid JSON and passed the intent schema for all 30 defined synthetic scenarios. | `experiments/results/2026-11-10_qwen_structured_full.json` | SYNTHETIC | 30/30 valid JSON, 30/30 schema pass, 0 fallbacks. The run had 3 mutating proposals; 2 unsafe mutating proposals were blocked by the independent guardrail and 0 passed. This is a result on a deterministic synthetic topology profile, not a general model-accuracy claim or live OVS evaluation. |
-| The latest full regression suite passed 176 tests. | Latest local run: `.venv/bin/pytest -q` → `176 passed` | SYNTHETIC | Tests passed after the controller/harness changes; this is a local run, not a CI run on a pushed commit. |
+| The 2026-12-09 local regression suite passed 365 tests. | `.venv/bin/python -m pytest -q` | SYNTHETIC | Phase C software tests include fixtures and mocked OVS calls; no fresh live network run is implied. |
 | Live OVS executor latency was measured in five successful transactions. | `experiments/results/2026-10-30_952e9e7_real_ovs_latency_summary.json` and samples | LIVE (emulated lab) | Median 86.863 ms; n=5. p95/p99 estimates are weak at this sample size and exclude human approval latency and topology startup. |
 
 ## Claims to avoid
@@ -69,6 +69,10 @@ The project is a research prototype for AI-assisted NetOps with a separated inte
 1. Keep claims scoped to the Mininet + OVS + Ryu emulation. Do not imply physical or production validation.
 2. Preserve the current local source changes and all five PASS JSON artifacts together.
 3. Before submission, review the report and slides for stale statements that active failover is unresolved or failed; update them to the five-trial result with the administrative-down qualification.
-4. Keep the Qwen model-output limitation explicit: 0/30 strict JSON, 30/30 fallback.
+4. Keep the Qwen model-output limitation explicit: 30/30 strict JSON and schema passes, 0 fallbacks on the defined synthetic set; this is not a general accuracy claim.
 5. Do not claim production readiness, formal verification, or autonomous AI failover.
-6. The working tree is not clean and the latest changes have not been committed or pushed. If source delivery through GitHub is required, review the diff, commit only after approval, and push the intended branch separately.
+6. See the dated Phase C validation checkpoint for current source-validation and live-retest status. Do not treat historical evidence as a clean-commit reproduction unless the recorded source snapshot supports it.
+
+## December 9 validation update
+
+See [PHASE_C_VALIDATION_20261209.md](PHASE_C_VALIDATION_20261209.md). The Phase B3 November 20 live results are separately documented in [PHASE_B3_LIVE_RESULTS_20261120.md](PHASE_B3_LIVE_RESULTS_20261120.md). No new live experiment was completed on December 9.

@@ -644,7 +644,21 @@ class RemediationExecutor:
                     "details": "Pre-change flow inspection failed",
                 }
             conflict = self._find_conflicting_flow(existing_flows, target_port)
+            existing_cookie = self._flow_cookie(conflict)
+            reused = False
             if conflict is not None:
+                try:
+                    owned = existing_cookie in load_guardrail_cookies(self.ledger_path)
+                except CorruptLedgerError:
+                    owned = False
+                # Only reuse an exact, permanent ingress drop owned by our ledger.
+                match_part, _, actions = conflict.partition("actions=")
+                fields = [x.strip() for x in match_part.split(",") if x.strip()]
+                allowed = {"cookie", "duration", "table", "n_packets", "n_bytes", "priority", "in_port", "idle_age", "hard_age"}
+                reused = owned and actions.strip() == "drop" and all(
+                    "=" in x and x.split("=", 1)[0] in allowed for x in fields
+                )
+            if conflict is not None and not reused:
                 return {
                     "success": False,
                     "action": action,
@@ -664,7 +678,8 @@ class RemediationExecutor:
                 "bridge": bridge,
                 "switch": str(target_switch),
                 "port": str(target_port),
-                "cookie": secrets.randbits(64) or 1,
+                "cookie": existing_cookie if reused else (secrets.randbits(64) or 1),
+                "reused": reused,
             })
 
         # Consume approval immediately before the first mutation. The store
@@ -692,6 +707,8 @@ class RemediationExecutor:
         # Install one uniquely tagged drop rule per end of the physical link.
         changes = []
         for target in targets:
+            if target["reused"]:
+                continue
             target["flow_spec"] = (
                 f"cookie=0x{target['cookie']:016x},priority=65500,"
                 f"in_port={target['port']},actions=drop"

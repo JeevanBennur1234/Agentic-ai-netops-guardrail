@@ -325,13 +325,13 @@ def test_pipeline_faults_endpoint(tmp_path):
     res = client.get("/api/pipeline/faults")
     assert res.status_code == 200
     faults = res.get_json()["faults"]
-    assert len(faults) == 4
+    assert len(faults) == 5
     ids = {f["id"] for f in faults}
     assert "mac_flooding" not in ids
-    assert len(get_live_faults_detail(mac_flood_generator=lambda *_: None)) == 4
+    assert len(get_live_faults_detail(mac_flood_generator=lambda *_: None)) == 5
     assert len(get_live_faults_detail(
         mac_flood_generator=lambda *_: None, mac_table_reset=lambda: True
-    )) == 5
+    )) == 6
     assert "trunk_down" in ids
     assert "redundant_trunk_restored" in ids
     assert "flow_drift" in ids
@@ -358,6 +358,7 @@ def test_pipeline_restore_endpoint_guarded(monkeypatch, tmp_path):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     app.config["NETOPS_RUN_COMMAND_OVERRIDE"] = mock_run
+    app.config["NETOPS_CONNECTIVITY_CHECKER_OVERRIDE"] = lambda: True
     client = app.test_client()
 
     # Unauthorized without token
@@ -413,6 +414,7 @@ def test_lab_reset_recovers_network_even_when_pipeline_stuck_in_approval(monkeyp
 
     executed_cmds = []
     app.config["NETOPS_RUN_COMMAND_OVERRIDE"] = lambda cmd, **kwargs: executed_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")
+    app.config["NETOPS_CONNECTIVITY_CHECKER_OVERRIDE"] = lambda: True
     client = app.test_client()
 
     res_awaiting = client.post(
@@ -456,6 +458,7 @@ def test_lab_reset_records_commands_and_timestamps_in_run_record(monkeypatch, tm
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     app.config["NETOPS_RUN_COMMAND_OVERRIDE"] = mock_run
+    app.config["NETOPS_CONNECTIVITY_CHECKER_OVERRIDE"] = lambda: True
     client = app.test_client()
 
     manager = PipelineRunManager(runs_dir)
@@ -515,12 +518,13 @@ def test_missing_connectivity_checker_fails_closed(tmp_path, monkeypatch):
     assert "connectivity" in reason.lower()
 
 
-def test_restore_flow_deletes_are_cookie_scoped_only():
+def test_restore_flow_deletes_are_scoped_to_every_lab_cookie():
     commands = build_lab_restore_commands(_live_injection_telemetry())
     delete_commands = [cmd for cmd in commands if "del-flows" in cmd]
-    assert len(delete_commands) == 2
-    for command in delete_commands:
-        assert any(arg.startswith("cookie=") for arg in command), command
+    expected_cookies = {"cookie=0x4e45544f5053/-1", "cookie=0x504843424c4b/-1"}
+    assert len(delete_commands) == 4  # two reserved cookies on each of two switches
+    assert {command[-1] for command in delete_commands} == expected_cookies
+    assert all(command[5] == "del-flows" for command in delete_commands)
     assert not any("--all" in arg for command in delete_commands for arg in command)
 
 
@@ -536,7 +540,7 @@ def test_restore_command_events_are_derived_from_live_telemetry(monkeypatch, tmp
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     result, status = execute_guarded_restore(
-        context={"run_command": fake_run, "telemetry": telemetry},
+        context={"run_command": fake_run, "telemetry": telemetry, "connectivity_checker": lambda: True},
         manager=PipelineRunManager(tmp_path / "runs"),
     )
     assert status == 200
@@ -772,6 +776,7 @@ def test_lab_restore_recovers_network_if_approval_store_is_unavailable(tmp_path)
             "approval_store": BrokenApprovalStore(),
             "run_command": fake_run,
             "telemetry": _live_injection_telemetry(),
+            "connectivity_checker": lambda: True,
         },
         manager=PipelineRunManager(tmp_path / "runs"),
     )
@@ -780,3 +785,67 @@ def test_lab_restore_recovers_network_if_approval_store_is_unavailable(tmp_path)
     expected_count = len(build_lab_restore_commands(_live_injection_telemetry()))
     assert len(result["completed_commands"]) == expected_count
     assert len(commands) == expected_count
+
+def test_lab_restore_reports_success_only_after_connectivity_recovers(monkeypatch, tmp_path):
+    from netops_guardrail.controller import pipeline_run
+
+    monkeypatch.setattr(pipeline_run.time, "sleep", lambda _seconds: None)
+    telemetry = _live_injection_telemetry()
+    attempts = iter([False, True])
+
+    def fake_run(command, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    result, status = pipeline_run.execute_guarded_restore(
+        context={
+            "run_command": fake_run,
+            "telemetry": telemetry,
+            "connectivity_checker": lambda: next(attempts),
+        },
+        manager=PipelineRunManager(tmp_path / "runs"),
+    )
+
+    assert status == 200
+    assert result["success"] is True
+    assert result["baseline_connectivity"]["status"] == "passed"
+    assert result["baseline_connectivity"]["attempts"] == 2
+
+
+def test_lab_restore_fails_if_connectivity_never_recovers(monkeypatch, tmp_path):
+    from netops_guardrail.controller import pipeline_run
+
+    monkeypatch.setattr(pipeline_run.time, "sleep", lambda _seconds: None)
+    telemetry = _live_injection_telemetry()
+
+    def fake_run(command, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    result, status = pipeline_run.execute_guarded_restore(
+        context={
+            "run_command": fake_run,
+            "telemetry": telemetry,
+            "connectivity_checker": lambda: False,
+        },
+        manager=PipelineRunManager(tmp_path / "runs"),
+    )
+
+    assert status == 500
+    assert result["success"] is False
+    assert result["baseline_connectivity"]["status"] == "failed"
+    assert "connectivity" in result["error"].lower()
+
+def test_redundant_trunk_cycles_only_live_blocked_endpoint(tmp_path):
+    telemetry = _live_injection_telemetry()
+    telemetry["switches"]["1"]["port_status"]["3"]["state"] = "UP"
+    telemetry["switches"]["2"]["port_status"]["2"]["state"] = "UP"
+    calls = []
+    result, code = execute_guarded_injection(
+        fault_id="redundant_trunk_restored",
+        context={"telemetry": telemetry, "sleep": lambda _: None,
+                 "run_command": lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr="")},
+        manager=PipelineRunManager(tmp_path / "runs"),
+    )
+    assert code == 201
+    assert calls[0][-2:] == ["s1-eth3", "down"]
+    assert calls[1][-2:] == ["s1-eth3", "up"]
+    assert len(calls) == 6

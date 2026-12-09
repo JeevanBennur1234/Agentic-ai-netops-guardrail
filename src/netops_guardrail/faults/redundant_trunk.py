@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 from netops_guardrail.controller.trunk_roles import derive_trunk_roles
@@ -47,10 +49,30 @@ class RedundantTrunkRestoredFault(Fault):
         context = context or {}
         run_command = context.get("run_command", subprocess.run)
         completed = []
+        sleep = context.get("sleep", time.sleep)
         try:
             commands = self._commands(context)
         except (KeyError, TypeError, ValueError) as exc:
             return {"success": False, "network_mutation_attempted": False, "error": str(exc)}
+        # Cycle only the STP-blocked endpoint, preserving the forwarding tree.
+        endpoints = context["target"]["endpoints"]
+        blocked = next((e for e in endpoints if e.get("stp_state") == "BLOCK" and e.get("port_state") == "UP"), None)
+        if blocked is None and not any(e.get("stp_state") == "BLOCK" and e.get("port_state") == "DOWN" for e in endpoints):
+            return {"success": False, "network_mutation_attempted": False, "error": "No proven blocked standby endpoint."}
+        if blocked is not None:
+            down = ("sudo", "-n", "ip", "link", "set", "dev", blocked["interface"], "down")
+            up = (*down[:-1], "up")
+            try:
+                result = run_command(list(down), shell=False, capture_output=True, text=True, check=False, timeout=4)
+                if result.returncode != 0:
+                    return {"success": False, "error": "Standby link down failed", "network_mutation_attempted": True}
+                completed.append(list(down))
+                sleep(3)
+            finally:
+                result = run_command(list(up), shell=False, capture_output=True, text=True, check=False, timeout=4)
+            if result.returncode != 0:
+                return {"success": False, "error": "Standby link recovery failed", "network_mutation_attempted": True}
+            completed.append(list(up))
         for command in commands:
             try:
                 result = run_command(
@@ -123,6 +145,41 @@ class RedundantTrunkRestoredFault(Fault):
         is_multi_switch = len(states) > 2
         derived = derive_trunk_roles(telemetry)
 
+        # A healthy ring always has a discovered STP-blocked standby link.
+        # Treat it as a restoration incident only when controller telemetry
+        # records a recent ADD for that exact standby pair.
+        standby_pairs = {
+            tuple(sorted(pair)) for pair in (derived.get("standby_trunks") or [])
+        }
+        reference = None
+        try:
+            reference = datetime.fromisoformat(
+                str(telemetry.get("updated_at_utc", "")).replace("Z", "+00:00")
+            )
+            if reference.tzinfo is None:
+                reference = reference.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+        recent_standby_add = False
+        if reference is not None:
+            cutoff = reference - timedelta(seconds=60)
+            for event in telemetry.get("link_events") or []:
+                if not isinstance(event, Mapping) or str(event.get("event", "")).upper() != "ADD":
+                    continue
+                try:
+                    event_time = datetime.fromisoformat(
+                        str(event.get("timestamp_utc", "")).replace("Z", "+00:00")
+                    )
+                    if event_time.tzinfo is None:
+                        event_time = event_time.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                left = f"s{str(event.get('src_switch', '')).strip()}-p{str(event.get('src_port', '')).strip()}"
+                right = f"s{str(event.get('dst_switch', '')).strip()}-p{str(event.get('dst_port', '')).strip()}"
+                if cutoff <= event_time <= reference and tuple(sorted((left, right))) in standby_pairs:
+                    recent_standby_add = True
+                    break
+
         if is_multi_switch:
             primary_present = len(derived.get("primary_trunks", [])) > 0
             standby_present = (
@@ -162,12 +219,29 @@ class RedundantTrunkRestoredFault(Fault):
             }
             standby_stp_blocked = "BLOCK" in standby_states.values()
 
+        # A subset of forwarding links is not proof of convergence.
+        # LISTEN/LEARN ports can temporarily partition the forwarding tree.
+        if is_multi_switch:
+            import networkx as nx
+            forwarding = nx.Graph()
+            forwarding.add_nodes_from(states)
+            for left, right in discovered_links:
+                ls, lp = left.split("-")
+                rs, rp = right.split("-")
+                if states.get(ls[1:], {}).get(lp[1:]) == "FORWARD" and states.get(rs[1:], {}).get(rp[1:]) == "FORWARD":
+                    forwarding.add_edge(ls[1:], rs[1:])
+            primary_forward = bool(forwarding) and nx.is_connected(forwarding) and nx.is_tree(forwarding)
+            host_access_forward = all(
+                state not in {"LISTEN", "LEARN", "UNKNOWN"}
+                for ports in states.values() for state in ports.values()
+            )
         prerequisites = {
             "primary_trunk_discovered": primary_present,
             "standby_trunk_discovered": standby_present,
             "primary_trunk_forwarding": primary_forward,
             "host_access_ports_forwarding": host_access_forward,
             "standby_endpoint_stp_blocked": standby_stp_blocked,
+            "recent_standby_link_add_event": recent_standby_add,
         }
         detected = all(prerequisites.values())
         if detected:

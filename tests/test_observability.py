@@ -542,9 +542,14 @@ def test_fault_injection_runs_ai_gate_and_returns_human_proposal(monkeypatch, tm
     import netops_guardrail.observability.server as server_module
 
     telemetry_path = tmp_path / "latest.json"
+    now = datetime.now(timezone.utc).isoformat()
     telemetry = {
-        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "updated_at_utc": now,
         "provenance": {"source": "live_telemetry", "producer": "test-controller"},
+        "link_events": [{
+            "timestamp_utc": now, "event": "ADD",
+            "src_switch": "1", "src_port": "3", "dst_switch": "2", "dst_port": "2",
+        }],
         "links": [
             {"src_switch": "1", "src_port": "2", "dst_switch": "2", "dst_port": "1"},
             {"src_switch": "1", "src_port": "3", "dst_switch": "2", "dst_port": "2"},
@@ -552,10 +557,12 @@ def test_fault_injection_runs_ai_gate_and_returns_human_proposal(monkeypatch, tm
         "switches": {
             "1": {
                 "ports": {"1": {}, "2": {}, "3": {}},
+                "port_status": {str(p): {"state": "UP"} for p in (1, 2, 3)},
                 "stp_port_states": {"1": "FORWARD", "2": "FORWARD", "3": "FORWARD"},
             },
             "2": {
                 "ports": {"1": {}, "2": {}, "3": {}},
+                "port_status": {str(p): {"state": "UP"} for p in (1, 2, 3)},
                 "stp_port_states": {"1": "FORWARD", "2": "BLOCK", "3": "FORWARD"},
             },
         },
@@ -590,8 +597,8 @@ def test_fault_injection_runs_ai_gate_and_returns_human_proposal(monkeypatch, tm
             "decision": "PENDING_HUMAN_APPROVAL",
             "intent": {
                 "action": "block",
-                "target_switch": "1",
-                "from_port": "3",
+                "target_switch": "2",
+                "from_port": "2",
                 "reason": "AI fault diagnosis",
             },
             "verification": {"safe": True, "checks": ["PASS: reachability preserved"]},
@@ -774,3 +781,106 @@ def test_human_verifier_has_compact_issue_and_decision_sections(
     assert "TEST FIXTURE — NOT LIVE TELEMETRY" in html
     assert "Proposed only — not applied to the network yet." in html
     assert "Technical details (fingerprints, timestamps and original reason)" in html
+
+
+
+def test_remove_flow_human_approval_reaches_guarded_executor(
+    mock_telemetry, mock_audit_log, tmp_path, monkeypatch
+):
+    """An approved remove_flow passes the API allowlist and reaches decide()."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from netops_guardrail.controller.human_verifier import HumanApprovalStore
+    from netops_guardrail.observability import server as server_module
+
+    monkeypatch.setenv("NETOPS_APPROVER_TOKENS", '{"netops-admin":"test-only-strong-token"}')
+    monkeypatch.setenv("NETOPS_CONNECTIVITY_CHECKER", "fake_checker:check")
+
+    telemetry_data = json.loads(open(mock_telemetry, encoding="utf-8").read())
+    telemetry_data["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+    with open(mock_telemetry, "w", encoding="utf-8") as handle:
+        json.dump(telemetry_data, handle)
+
+    approval_path = str(tmp_path / "remove-flow-approvals.json")
+    app = server_module.create_metrics_app(
+        telemetry_path=mock_telemetry,
+        audit_log_path=mock_audit_log,
+        trace_log_path=str(tmp_path / "remove-flow-trace.jsonl"),
+        approval_path=approval_path,
+    )
+    store = HumanApprovalStore(approval_path)
+    proposal = store.create_proposal(
+        intent={
+            "action": "remove_flow",
+            "target_switch": "1",
+            "cookie": "88271296285771",
+            "priority": "65001",
+            "match": {"eth_type": "0x0800", "nw_src": "10.0.0.1", "nw_dst": "10.0.0.2"},
+            "reason": "Remove the exact detector-identified blackhole rule",
+        },
+        verifier_result={"safe": True, "checks": ["exact tagged flow validated"]},
+        telemetry_path=mock_telemetry,
+        incident_context={
+            "fault_type": "flow_blackhole",
+            "detector_evidence": {"matched_flows": [{
+                "cookie": "88271296285771",
+                "priority": 65001,
+                "nw_src": "10.0.0.1",
+                "nw_dst": "10.0.0.2",
+            }]},
+        },
+    )
+
+    client = app.test_client()
+    headers = {
+        "Authorization": "Bearer test-only-strong-token",
+        "Content-Type": "application/json",
+    }
+    decision = client.post(
+        f"/api/approvals/{proposal['proposal_id']}/decision",
+        headers=headers,
+        json={
+            "decision": "approve",
+            "reason": "Reviewed exact cookie and match",
+            "proposal_fingerprint": proposal["proposal_fingerprint"],
+        },
+    )
+    assert decision.status_code == 200
+    assert decision.get_json()["proposal"]["status"] == "approved"
+
+    original_import_module = server_module.importlib.import_module
+    monkeypatch.setattr(
+        server_module.importlib,
+        "import_module",
+        lambda name: (
+            SimpleNamespace(check=lambda: True)
+            if name == "fake_checker"
+            else original_import_module(name)
+        ),
+    )
+    seen = {}
+
+    def fake_decide(**kwargs):
+        seen.update(kwargs)
+        return {
+            "decision": "APPROVED",
+            "execution": {
+                "success": True,
+                "action": "remove_flow",
+                "connectivity_verified": True,
+            },
+        }
+
+    app.config["NETOPS_DECIDE"] = fake_decide
+    execution = client.post(
+        f"/api/approvals/{proposal['proposal_id']}/execute",
+        headers=headers,
+        json={},
+    )
+
+    assert execution.status_code == 200, execution.get_json()
+    assert seen["execute_approved"] is True
+    assert seen["approval_id"] == proposal["proposal_id"]
+    assert seen["approval_store"].path == store.path
+    assert execution.get_json()["result"]["execution"]["success"] is True

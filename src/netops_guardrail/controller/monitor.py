@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from netops_guardrail.faults.flow_blackhole import FlowBlackholeFault
 from netops_guardrail.faults.flow_rule_drift import FlowRuleDriftFault
 from netops_guardrail.faults.link_flapping import LinkFlappingFault
 from netops_guardrail.faults.mac_flooding import MacFloodingFault
@@ -169,6 +170,7 @@ def detect_incidents(
     detectors = (
         ("standby_forwarding_anomaly", StandbyForwardingFault().detector),
         ("flow_rule_drift", FlowRuleDriftFault().detector),
+        ("flow_blackhole", FlowBlackholeFault().detector),
         ("link_flapping", LinkFlappingFault().detector),
         ("mac_flooding", MacFloodingFault().detector),
         ("trunk_down", TrunkDownFault().detector),

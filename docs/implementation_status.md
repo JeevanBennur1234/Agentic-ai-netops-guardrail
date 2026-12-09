@@ -1,5 +1,7 @@
 # Agentic AI-NetOps Guardrail - Implementation Status
 
+> **2026-12-09 Phase C checkpoint:** 365 local tests passed; Ruff clean. The active feature branch includes new host-pair blackhole, active-link flapping and restored-standby-trunk code. Fresh live revalidation is pending due to stale lab bridges. The November 13 status below is historical. See [PHASE_C_VALIDATION_20261209.md](PHASE_C_VALIDATION_20261209.md).
+
 > **Current status update — 2026-11-13:** This section supersedes older failover/test counts below. The local branch is `p2/experimental-evidence`; the five successful active-trunk failover artifacts are trials 02, 03, 06, 07 and 08 in `experiments/results/2026-11-13_live_active_failover_trial_*.json`. Each completed a 90-second Mininet + OVS + Ryu observation window with 0% baseline loss, alternate-path recovery in 9.042–10.131 seconds, and zero post-recovery loss samples. Fault injection was OpenFlow 1.3 administrative port-down, not physical cable unplug and not AI-driven remediation. Trials 04 and 05 are INCONCLUSIVE because baseline connectivity was not ready. Latest local regression: **176 passed**. The failover harness/controller changes and evidence are currently local and uncommitted; HEAD is five commits ahead of `origin/master`. See `docs/CLAIMS_EVIDENCE.md` for the current claim boundaries.
 
 

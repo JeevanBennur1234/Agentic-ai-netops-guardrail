@@ -35,14 +35,14 @@ def ring4_snapshot():
 def test_targets_are_derived_from_live_ring4_telemetry():
     telemetry = ring4_snapshot()
     primary = resolve_fault_target("trunk_down", telemetry)
-    standby = resolve_fault_target("link_flapping", telemetry)
+    active_flap = resolve_fault_target("link_flapping", telemetry)
     flow = resolve_fault_target("flow_drift", telemetry)
     mac = resolve_fault_target("mac_flooding", telemetry)
 
     assert primary["role"] == "primary"
     assert primary["endpoint"]["bridge"] in {"s1", "s2", "s3", "s4"}
-    assert standby["role"] == "standby"
-    assert standby["endpoint"]["interface"].startswith("s")
+    assert active_flap["role"] == "primary"
+    assert active_flap["endpoint"]["interface"].startswith("s")
     assert flow["kind"] == "flow_table"
     assert flow["bridge"] in {"s1", "s2", "s3", "s4"}
     assert mac["endpoint"]["switch_id"] == "1"
@@ -94,8 +94,41 @@ def test_trunk_down_detector_uses_recent_deleted_link_and_physical_port_state():
     assert result["failed_links"][0]["endpoints"][0]["switch_id"] == "1"
 
 
-def test_redundant_trunk_detector_recognizes_ring4_without_fixed_ports():
+def test_redundant_trunk_detector_recognizes_recent_standby_link_restore():
     from netops_guardrail.faults.redundant_trunk import RedundantTrunkRestoredFault
-    result = RedundantTrunkRestoredFault().detector(ring4_snapshot())
+    telemetry = ring4_snapshot()
+    telemetry["link_events"] = [{
+        "timestamp_utc": telemetry["updated_at_utc"], "event": "ADD",
+        "src_switch": "3", "src_port": "2", "dst_switch": "4", "dst_port": "4",
+    }]
+    result = RedundantTrunkRestoredFault().detector(telemetry)
     assert result["detected"] is True
     assert result["prerequisites"]["standby_endpoint_stp_blocked"] is True
+    assert result["prerequisites"]["recent_standby_link_add_event"] is True
+
+
+def test_redundant_trunk_detector_does_not_flag_steady_state_stp_blocking():
+    from netops_guardrail.faults.redundant_trunk import RedundantTrunkRestoredFault
+    result = RedundantTrunkRestoredFault().detector(ring4_snapshot())
+    assert result["detected"] is False
+    assert result["prerequisites"]["standby_endpoint_stp_blocked"] is True
+    assert result["prerequisites"]["recent_standby_link_add_event"] is False
+
+
+def test_target_resolution_rejects_lab_injected_live_provenance():
+    telemetry = ring4_snapshot()
+    telemetry["provenance"] = {
+        "source": "lab_injected_live",
+        "producer": "fault_injector",
+    }
+    with pytest.raises(TargetResolutionError, match="controller-produced live telemetry"):
+        resolve_fault_target("trunk_down", telemetry)
+
+
+def test_restored_trunk_rejects_transient_stp_partition():
+    from netops_guardrail.faults.redundant_trunk import RedundantTrunkRestoredFault
+    telemetry = ring4_snapshot()
+    telemetry["link_events"] = [{"timestamp_utc": telemetry["updated_at_utc"], "event": "ADD",
+        "src_switch": "3", "src_port": "2", "dst_switch": "4", "dst_port": "4"}]
+    telemetry["switches"]["4"]["stp_port_states"]["3"] = "LISTEN"
+    assert not RedundantTrunkRestoredFault().detector(telemetry)["detected"]

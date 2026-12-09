@@ -1,5 +1,6 @@
 """Central registry for supported fault scenarios."""
 
+from netops_guardrail.faults.flow_blackhole import FlowBlackholeFault
 from netops_guardrail.faults.flow_rule_drift import FlowRuleDriftFault
 from netops_guardrail.faults.link_flapping import LinkFlappingFault
 from netops_guardrail.faults.mac_flooding import MacFloodingFault
@@ -13,6 +14,7 @@ LIVE_INJECTABLE_FAULTS = {
     "redundant_trunk_restored",
     "flow_drift",
     "flow_rule_drift",
+    "flow_blackhole",
     "link_flapping",
     "mac_flooding",
 }
@@ -29,6 +31,7 @@ FAULTS = {
         RedundantTrunkRestoredFault(),
         StandbyForwardingFault(),
         FlowRuleDriftFault(),
+        FlowBlackholeFault(),
         LinkFlappingFault(),
         MacFloodingFault(),
         TrunkDownFault(),

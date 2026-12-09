@@ -533,4 +533,4 @@ def test_scope_of_execution_non_block_faults_terminate_at_recommendation_only(
         headers={"Authorization": "Bearer test-token"},
     )
     assert res.status_code == 409
-    assert "only 'block' is executable" in res.get_json()["error"]
+    assert "not in the executable approval allowlist" in res.get_json()["error"]

@@ -62,10 +62,10 @@ if ss -ltn 2>/dev/null | grep -q ':8000'; then
 fi
 
 echo "Starting local NetOps Guardrail observability server."
-echo "Human Verifier token: ${NETOPS_APPROVER_TOKEN}"
-echo "Lab operator token:   ${NETOPS_CHAOS_API_TOKEN}"
-echo "Tokens are stored in $SECRETS_FILE (directory mode 700, file mode 600)."
-echo "Keep this terminal open. These are local development credentials; do not share them."
+echo "Human Verifier token: configured (value hidden)"
+echo "Lab operator token:   configured (value hidden)"
+echo "Tokens are stored securely in $SECRETS_FILE (directory mode 700, file mode 600)."
+echo "Keep this terminal open. Do not share local development credentials."
 
 echo "Starting background Incident Monitor with periodic heartbeat..."
 "$PY" -m netops_guardrail.controller.monitor \

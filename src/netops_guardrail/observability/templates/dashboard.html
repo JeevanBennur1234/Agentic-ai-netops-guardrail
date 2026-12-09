@@ -90,7 +90,7 @@
           </div>
           <div class="preflight-item" id="pf-run">
             <span class="pf-indicator unknown" id="pf-run-dot">●</span>
-            <span class="pf-label">No Active Pipeline Run:</span>
+            <span class="pf-label">Pipeline Run:</span>
             <span class="pf-val" id="pf-run-val">UNKNOWN</span>
           </div>
           <div class="preflight-item" id="pf-token">
@@ -112,6 +112,13 @@
             <select id="fault-select" class="form-select" onchange="onFaultSelectionChanged()">
               <option value="" disabled selected>Loading faults...</option>
             </select>
+          </div>
+          <div id="flow-blackhole-host-pair" class="form-group" style="display:none">
+            <label for="flow-blackhole-src-ip" class="form-label">Source Host IPv4</label>
+            <input type="text" id="flow-blackhole-src-ip" class="form-input" placeholder="Observed Mininet source IP, e.g. 10.0.0.1" inputmode="decimal" oninput="updateInjectButtonState()" />
+            <label for="flow-blackhole-dst-ip" class="form-label" style="margin-top:8px">Destination Host IPv4</label>
+            <input type="text" id="flow-blackhole-dst-ip" class="form-input" placeholder="Observed Mininet destination IP, e.g. 10.0.0.2" inputmode="decimal" oninput="updateInjectButtonState()" />
+            <span class="form-hint">Enter the host IPs observed from live Mininet. Only this directed IP pair is targeted.</span>
           </div>
           <div class="fault-meta" id="fault-meta-box">
             <div class="fault-target"><strong>Target:</strong> <span id="fault-target-text">--</span></div>
@@ -185,12 +192,12 @@
           </div>
         </div>
         <div class="topology-legend">
-          <span class="legend-chip"><i class="dot dot-switch"></i> Switch (Catalyst 2960)</span>
+          <span class="legend-chip"><i class="dot dot-switch"></i> Open vSwitch (OpenFlow 1.3)</span>
           <span class="legend-chip"><i class="dot dot-port-fwd"></i> Port (Forwarding)</span>
           <span class="legend-chip"><i class="dot dot-port-blk"></i> Port (STP Blocked)</span>
           <span class="legend-chip"><i class="dot dot-host"></i> Host (PC)</span>
-          <span class="legend-chip"><i class="line line-primary"></i> Primary Trunk (s1-eth2 &harr; s2-eth1)</span>
-          <span class="legend-chip"><i class="line line-standby"></i> Standby Trunk (s1-eth3 &harr; s2-eth2)</span>
+          <span class="legend-chip"><i class="line line-primary"></i> Path A: s1 → s2 → s4</span>
+          <span class="legend-chip"><i class="line line-standby"></i> Path B: s1 → s3 → s4</span>
         </div>
       </div>
 

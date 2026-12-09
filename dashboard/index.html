@@ -113,6 +113,13 @@
               <option value="" disabled selected>Loading faults...</option>
             </select>
           </div>
+          <div id="flow-blackhole-host-pair" class="form-group" style="display:none">
+            <label for="flow-blackhole-src-ip" class="form-label">Source Host IPv4</label>
+            <input type="text" id="flow-blackhole-src-ip" class="form-input" placeholder="Observed Mininet source IP, e.g. 10.0.0.1" inputmode="decimal" oninput="updateInjectButtonState()" />
+            <label for="flow-blackhole-dst-ip" class="form-label" style="margin-top:8px">Destination Host IPv4</label>
+            <input type="text" id="flow-blackhole-dst-ip" class="form-input" placeholder="Observed Mininet destination IP, e.g. 10.0.0.2" inputmode="decimal" oninput="updateInjectButtonState()" />
+            <span class="form-hint">Enter the host IPs observed from live Mininet. Only this directed IP pair is targeted.</span>
+          </div>
           <div class="fault-meta" id="fault-meta-box">
             <div class="fault-target"><strong>Target:</strong> <span id="fault-target-text">--</span></div>
             <div class="fault-desc" id="fault-desc-text">--</div>

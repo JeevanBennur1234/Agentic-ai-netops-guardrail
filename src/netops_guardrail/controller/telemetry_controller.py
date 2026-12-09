@@ -499,6 +499,50 @@ class TelemetryController(app_manager.RyuApp):
             port_req
         )
 
+        # Port-status events are change notifications, not an initial inventory.
+        # Request port descriptions on every datapath connection so telemetry
+        # has an authoritative UP/DOWN state before the first link flap occurs.
+        port_desc_req = datapath.ofproto_parser.OFPPortDescStatsRequest(
+            datapath, 0
+        )
+        datapath.send_msg(port_desc_req)
+
+    # ==========================================================
+    # PORT DESCRIPTION RESPONSE
+    # ==========================================================
+
+    @set_ev_cls(
+        ofp_event.EventOFPPortDescStatsReply,
+        MAIN_DISPATCHER
+    )
+    def port_desc_stats_reply_handler(self, ev):
+        datapath = ev.msg.datapath
+        ofproto = datapath.ofproto
+        switch_id = str(datapath.id)
+        statuses = self.telemetry["switches"].setdefault(
+            switch_id, {"ports": {}, "flows": []}
+        ).setdefault("port_status", {})
+
+        for desc in ev.msg.body:
+            port_id = str(desc.port_no)
+            # LOCAL/reserved ports are not physical fault targets.
+            try:
+                if int(port_id) >= 4294967040:
+                    continue
+            except ValueError:
+                continue
+            config = int(getattr(desc, "config", 0))
+            state = int(getattr(desc, "state", 0))
+            admin_down = bool(config & getattr(ofproto, "OFPPC_PORT_DOWN", 1))
+            link_down = bool(state & getattr(ofproto, "OFPPS_LINK_DOWN", 1))
+            statuses[port_id] = {
+                "state": "DOWN" if admin_down or link_down else "UP",
+                "reason": "PORT_DESC",
+                "link_down": link_down,
+                "admin_down": admin_down,
+            }
+        self._write_telemetry()
+
     # ==========================================================
     # FLOW STATISTICS RESPONSE
     # ==========================================================

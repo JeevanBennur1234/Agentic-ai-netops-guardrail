@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -619,7 +620,7 @@ def execute_guarded_injection(
     if not isinstance(telemetry, Mapping):
         return {"error": "Live controller telemetry is required to resolve injection targets.", "fault_id": fault_id}, 503
     try:
-        execution_target = resolve_fault_target(fault_id, telemetry)
+        execution_target = resolve_fault_target(fault_id, telemetry, host_pair=context.get("host_pair"))
     except TargetResolutionError as exc:
         return {"error": f"Live target resolution refused: {exc}", "fault_id": fault_id}, 409
 
@@ -699,7 +700,7 @@ def execute_guarded_injection(
 
     # Injection succeeded: initialize new PipelineRun
     run_id = f"run-{uuid.uuid4().hex[:12]}"
-    is_executable = fault_id == "redundant_trunk_restored"
+    is_executable = fault_id in {"redundant_trunk_restored", "flow_blackhole", "flow_drift", "link_flapping"}
     run = PipelineRun(
         run_id=run_id,
         fault_id=fault_id,
@@ -840,8 +841,37 @@ def execute_guarded_restore(
                 }
             )
 
+    # Do not report a successful reset merely because commands returned 0.
+    # Verify real bidirectional h1<->h2 reachability after OVS/STP has settled.
+    connectivity_info = {"status": "not_configured", "passed": None, "attempts": 0}
+    connectivity_checker = context.get("connectivity_checker")
+    if not callable(connectivity_checker):
+        connectivity_info["error"] = "Independent bidirectional connectivity checker is not configured."
+    if callable(connectivity_checker) and failed:
+        connectivity_info.update({
+            "status": "not_checked",
+            "error": "Connectivity verification was skipped because one or more restore commands failed.",
+        })
+    if callable(connectivity_checker) and not failed:
+        connectivity_info["status"] = "failed"
+        for attempt in range(1, 11):
+            connectivity_info["attempts"] = attempt
+            try:
+                if connectivity_checker() is True:
+                    connectivity_info.update({"status": "passed", "passed": True})
+                    break
+            except Exception as exc:
+                connectivity_info["error"] = f"{type(exc).__name__}: {exc}"
+            if attempt < 10:
+                time.sleep(0.5)
+        if connectivity_info["status"] != "passed":
+            connectivity_info["passed"] = False
+            connectivity_info.setdefault(
+                "error", "Bidirectional h1<->h2 connectivity did not recover after lab reset."
+            )
+
     restore_completed_at = _now_utc()
-    all_ok = len(failed) == 0
+    all_ok = len(failed) == 0 and connectivity_info["status"] == "passed"
 
     # Record each use in the run record with commands and timestamps
     updated_run = None
@@ -859,13 +889,14 @@ def execute_guarded_restore(
             "failed_commands": failed,
             "completed_count": len(completed),
             "failed_count": len(failed),
+            "baseline_connectivity": connectivity_info,
         }
         if current_run and manager.is_run_active():
             current_run.complete_stage(
                 "connectivity_verified",
                 evidence=restore_evidence,
             )
-            manager.finalize_run(current_run, outcome="rolled_back")
+            manager.finalize_run(current_run, outcome="rolled_back" if all_ok else "failed")
             updated_run = current_run.to_dict()
         else:
             # Create a run record for the lab reset when idle
@@ -878,7 +909,7 @@ def execute_guarded_restore(
             reset_run.start_stage("fault_injected", evidence={"trigger": "manual_lab_reset"})
             reset_run.complete_stage("fault_injected")
             reset_run.complete_stage("connectivity_verified", evidence=restore_evidence)
-            manager.finalize_run(reset_run, outcome="rolled_back")
+            manager.finalize_run(reset_run, outcome="rolled_back" if all_ok else "failed")
             updated_run = reset_run.to_dict()
 
     response_payload = {
@@ -888,6 +919,8 @@ def execute_guarded_restore(
         "completed_commands": completed,
         "failed_commands": failed,
         "command_events": command_events,
+        "baseline_connectivity": connectivity_info,
+        "error": connectivity_info.get("error") if connectivity_info.get("status") != "passed" else None,
         "run": updated_run,
     }
     return response_payload, 200 if all_ok else 500
@@ -913,12 +946,17 @@ def get_live_faults_detail(
          "target": "A live switch flow table selected from current telemetry",
          "description": "Installs a uniquely tagged drop rule for reserved demo EtherType 0x88b5.",
          "commands": ["Generated from telemetry-derived bridge ID"],
-         "safe_expectation": "Remove only the identified marker-cookie rule.", "executable": False},
-        {"id": "link_flapping", "name": "link_flapping", "display_name": "Repeated standby link flapping",
-         "target": "A standby trunk endpoint identified by current STP telemetry",
-         "description": "Performs bounded down/up transitions on one proven standby endpoint.",
+         "safe_expectation": "Remove only the exact marker cookie, priority and eth_type match through guarded remove_flow.", "executable": True},
+        {"id": "flow_blackhole", "name": "flow_blackhole", "display_name": "Host-pair flow blackhole",
+         "target": "A live switch selected from current flow telemetry and two Mininet-observed host IPs",
+         "description": "Installs one cookie-tagged drop rule for exactly one source/destination IP pair.",
+         "commands": ["Generated from telemetry-derived bridge ID and request-supplied live host IPs"],
+         "safe_expectation": "Remove only the exact cookie, priority and IP match through guarded remove_flow.", "executable": True},
+        {"id": "link_flapping", "name": "link_flapping", "display_name": "Repeated active link flapping",
+         "target": "An active forwarding trunk endpoint identified by current STP telemetry",
+         "description": "Performs bounded down/up transitions on one proven active endpoint.",
          "commands": ["Generated from telemetry-derived interface ID"],
-         "safe_expectation": "Keep the primary path and host-facing links operational.", "executable": False},
+         "safe_expectation": "Keep the alternate STP path and host-facing links operational.", "executable": True},
         {"id": "mac_flooding", "name": "mac_flooding", "display_name": "MAC address flooding",
          "target": "A live host access attachment identified from MAC-learning telemetry",
          "description": "Uses an explicitly configured bounded frame generator on the resolved access interface.",

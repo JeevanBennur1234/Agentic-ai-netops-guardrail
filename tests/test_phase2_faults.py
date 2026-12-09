@@ -67,12 +67,15 @@ def test_link_flapping_detector_counts_only_recent_target_link_events():
         "2": {"stp_port_states": {"1": "FORWARD", "2": "FORWARD"}},
     }
     telemetry["links"] = [
-        {"src_switch": "1", "src_port": "3", "dst_switch": "2", "dst_port": "2"}
+        {"src_switch": "1", "src_port": "2", "dst_switch": "2", "dst_port": "1"}
     ]
+    for event in telemetry["link_events"]:
+        event["src_port"] = "2"
+        event["dst_port"] = "1"
     result = get_fault("link_flapping").detector(telemetry)
     assert result["detected"] is True
     assert result["event_count"] == 4
-    assert result["standby_endpoints"] == ["s1-p3", "s2-p2"]
+    assert result["active_endpoints"] == ["s1-p2", "s2-p1"]
 
 
 def test_link_flapping_detector_ignores_old_or_unrelated_events():
@@ -94,10 +97,10 @@ def test_link_flapping_injector_is_bounded_and_restore_sets_interface_up():
     injected = fault.injector({
         "run_command": fake_run, "sleep": lambda _: None,
         "cycles": 2, "interval_seconds": 0,
-        "target": {"kind": "trunk", "role": "standby", "endpoint": {"interface": "s4-eth4"}},
+        "target": {"kind": "trunk", "role": "primary", "endpoint": {"interface": "s1-eth3"}},
     })
     restored = fault.restore({"run_command": fake_run,
-        "target": {"kind": "trunk", "role": "standby", "endpoint": {"interface": "s4-eth4"}}})
+        "target": {"kind": "trunk", "role": "primary", "endpoint": {"interface": "s1-eth3"}}})
     assert injected["success"] is True
     assert injected["cycles"] == 2
     assert len(calls) == 5

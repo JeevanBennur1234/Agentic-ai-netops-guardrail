@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from netops_guardrail.controller.trunk_roles import derive_trunk_roles
 
 MARKER_COOKIE = 0x4E45544F5053
+FLOW_BLACKHOLE_COOKIE = 0x504843424C4B
 
 
 class TargetResolutionError(ValueError):
@@ -17,7 +18,7 @@ class TargetResolutionError(ValueError):
 def _fresh_live_snapshot(telemetry: Mapping[str, Any], max_age_seconds: float = 30.0) -> None:
     provenance = telemetry.get("provenance")
     source = provenance.get("source") if isinstance(provenance, Mapping) else None
-    if source not in {"live_telemetry", "lab_injected_live"}:
+    if source != "live_telemetry":
         raise TargetResolutionError("Target resolution requires controller-produced live telemetry.")
     value = telemetry.get("updated_at_utc")
     if not isinstance(value, str):
@@ -64,7 +65,7 @@ def _role_pairs(telemetry: Mapping[str, Any], role: str) -> list[list[str]]:
     return list(derived.get(f"{role}_trunks") or [])
 
 
-def resolve_fault_target(fault_id: str, telemetry: Mapping[str, Any]) -> dict[str, Any]:
+def resolve_fault_target(fault_id: str, telemetry: Mapping[str, Any], host_pair: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Return a verified, telemetry-derived target; never guess a switch or port."""
     _fresh_live_snapshot(telemetry)
     switches = telemetry.get("switches") or {}
@@ -72,7 +73,8 @@ def resolve_fault_target(fault_id: str, telemetry: Mapping[str, Any]) -> dict[st
         raise TargetResolutionError("No live switches are available for target resolution.")
 
     if fault_id in {"trunk_down", "link_flapping"}:
-        role = "primary" if fault_id == "trunk_down" else "standby"
+        # Never inject active-path faults on the STP-blocked standby path.
+        role = "primary"
         pairs = _role_pairs(telemetry, role)
         if not pairs:
             raise TargetResolutionError(f"No live {role} trunk is proven by STP telemetry.")
@@ -112,6 +114,42 @@ def resolve_fault_target(fault_id: str, telemetry: Mapping[str, Any]) -> dict[st
                 return {"kind": "restorable_link", "role": "standby",
                         "endpoints": endpoints, "link": list(pair)}
         raise TargetResolutionError("No STP-blocked standby trunk with two telemetry-confirmed physical endpoints was found.")
+
+    if fault_id == "flow_blackhole":
+        import ipaddress
+        host_pair = host_pair or telemetry.get("phase_c_host_pair") or {}
+        try:
+            src = str(ipaddress.ip_address(str(host_pair.get("src_ip", "")).strip()))
+            dst = str(ipaddress.ip_address(str(host_pair.get("dst_ip", "")).strip()))
+        except ValueError as exc:
+            raise TargetResolutionError("flow_blackhole requires two valid host IPs discovered from live Mininet.") from exc
+        if src == dst:
+            raise TargetResolutionError("flow_blackhole source and destination IPs must differ.")
+        candidates = []
+        for switch_id, switch in switches.items():
+            if not isinstance(switch, Mapping) or not isinstance(switch.get("flows"), list):
+                continue
+            existing_cookies = set()
+            for flow in switch["flows"]:
+                if isinstance(flow, Mapping):
+                    try:
+                        existing_cookies.add(int(str(flow.get("cookie", "0")), 0))
+                    except (TypeError, ValueError):
+                        pass
+            if FLOW_BLACKHOLE_COOKIE in existing_cookies:
+                continue
+            ports = switch.get("port_status") or {}
+            physical_ports = [str(port_id) for port_id in (switch.get("ports") or {})
+                              if str(port_id).isdigit() and int(str(port_id)) < 4294967040]
+            if not physical_ports or any(str((ports.get(port_id) or {}).get("state", "")).upper() != "UP"
+                                         for port_id in physical_ports):
+                continue
+            candidates.append(str(switch_id))
+        if not candidates:
+            raise TargetResolutionError("No switch with fresh flow and all-physical-ports-UP telemetry is available.")
+        switch_id = sorted(candidates)[0]
+        return {"kind": "flow_blackhole", "switch_id": switch_id, "bridge": f"s{switch_id}",
+                "src_ip": src, "dst_ip": dst}
 
     if fault_id in {"flow_drift", "flow_rule_drift"}:
         candidates = []
@@ -171,8 +209,11 @@ def build_lab_restore_commands(telemetry: Mapping[str, Any]) -> list[tuple[str, 
                              "mod-port", bridge, str(numeric_port), "up"))
             commands.append(("sudo", "-n", "ip", "link", "set", "dev",
                              f"{bridge}-eth{numeric_port}", "up"))
-        commands.append(("sudo", "-n", "ovs-ofctl", "-O", "OpenFlow13",
-                         "del-flows", bridge, f"cookie=0x{MARKER_COOKIE:x}/-1"))
+        # Remove only the two cookie namespaces reserved by this lab.
+        # Never flush unrelated controller, learned, STP, or table-miss flows.
+        for marker_cookie in (MARKER_COOKIE, FLOW_BLACKHOLE_COOKIE):
+            commands.append(("sudo", "-n", "ovs-ofctl", "-O", "OpenFlow13",
+                             "del-flows", bridge, f"cookie=0x{marker_cookie:x}/-1"))
     if not commands:
         raise TargetResolutionError("No physical switch ports were discovered for lab restore.")
     return commands

@@ -13,6 +13,9 @@ from netops_guardrail.observability.blueprints.auth import authenticated_approve
 
 proposals_bp = Blueprint("proposals", __name__)
 
+# Keep this aligned with the actions accepted by the guarded pipeline.
+EXECUTABLE_APPROVAL_ACTIONS = frozenset({"block", "disable_port", "remove_flow"})
+
 
 def _get_pipeline_manager() -> PipelineRunManager:
     runs_dir = current_app.config.get("NETOPS_PIPELINE_RUNS_DIR")
@@ -131,17 +134,16 @@ def api_human_approval_decision(proposal_id):
         run.proposal_id = proposal_id
         if updated["status"] == "approved":
             intent = current.get("intent") or {}
-            # Scope of execution: only block is executable
-            if intent.get("action") != "block" or not run.executable:
+            if intent.get("action") not in EXECUTABLE_APPROVAL_ACTIONS or not run.executable:
                 run.complete_stage("awaiting_approval")
                 run.complete_stage("approved")
                 run.skip_stage(
                     "executed",
-                    reason="Scope of execution: only 'block' is executable; recommendation only.",
+                    reason="This action is outside the executable approval allowlist or the run is review-only.",
                 )
                 run.skip_stage(
                     "connectivity_verified",
-                    reason="Recommendation only; no network mutation executed.",
+                    reason="Review-only approval; no network mutation executed.",
                 )
                 run.status = "RECOMMENDATION_ONLY"
                 pipeline_mgr.finalize_run(run, outcome="recommendation_only")
@@ -183,13 +185,16 @@ def api_execute_human_approved(proposal_id):
     if proposal.get("execution_allowed", True) is False or proposal.get("requested_by") == "presentation-demo":
         return jsonify({"error": "This proposal is review-only; network execution is disabled."}), 409
 
-    # Scope of execution: only 'block' is executable
+    # Enforce the same explicit action allowlist used by the live pipeline.
+    # remove_flow is permitted only through its independently verified,
+    # cookie-scoped executor path.
     intent = proposal.get("intent") or {}
-    if intent.get("action") != "block":
+    action = intent.get("action")
+    if action not in EXECUTABLE_APPROVAL_ACTIONS:
         return jsonify({
             "error": (
-                f"Scope of execution: only 'block' is executable. "
-                f"Action '{intent.get('action')}' is recommendation-only; executor cannot be called."
+                f"Action '{action}' is not in the executable approval allowlist; "
+                "executor cannot be called."
             )
         }), 409
 

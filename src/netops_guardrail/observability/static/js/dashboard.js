@@ -121,7 +121,7 @@
 
     function refreshNow() {
       clearTimeout(pollTimer);
-      pollDashboard();
+      return pollDashboard();
     }
 
     // ==========================================
@@ -166,6 +166,8 @@
       const select = document.getElementById('fault-select');
       const faultId = select.value;
       const fault = availableFaults.find(f => (f.id === faultId || f.name === faultId));
+      const hostPairBox = document.getElementById('flow-blackhole-host-pair');
+      if (hostPairBox) hostPairBox.style.display = faultId === 'flow_blackhole' ? 'block' : 'none';
       if (!fault) return;
 
       document.getElementById('fault-target-text').textContent = fault.target || '--';
@@ -181,7 +183,13 @@
       const btn = document.getElementById('btn-inject-fault');
       const isReady = currentPreflight && currentPreflight.ready === true;
       const selectedFault = availableFaults.find(f => (f.id === select.value || f.name === select.value));
-      btn.disabled = !select.value || !isReady || selectedFault?.live_available === false;
+      let hostPairReady = true;
+      if (select.value === 'flow_blackhole') {
+        const srcIp = (document.getElementById('flow-blackhole-src-ip')?.value || '').trim();
+        const dstIp = (document.getElementById('flow-blackhole-dst-ip')?.value || '').trim();
+        hostPairReady = Boolean(srcIp && dstIp && srcIp !== dstIp);
+      }
+      btn.disabled = !select.value || !isReady || selectedFault?.live_available === false || !hostPairReady;
     }
 
     async function injectSelectedFault() {
@@ -189,6 +197,12 @@
       const select = document.getElementById('fault-select');
       const faultId = select.value;
       if (!faultId) return;
+      // Execution feedback belongs to a previous proposal, not this new fault.
+      const previousExecutionFeedback = document.getElementById('exec-feedback');
+      if (previousExecutionFeedback) {
+        previousExecutionFeedback.style.display = 'none';
+        previousExecutionFeedback.textContent = '';
+      }
 
       const feedback = document.getElementById('injection-feedback');
       feedback.style.display = 'block';
@@ -199,10 +213,21 @@
       btn.disabled = true;
 
       try {
+        const injectionPayload = { fault_id: faultId };
+        if (faultId === 'flow_blackhole') {
+          const srcIp = (document.getElementById('flow-blackhole-src-ip')?.value || '').trim();
+          const dstIp = (document.getElementById('flow-blackhole-dst-ip')?.value || '').trim();
+          if (!srcIp || !dstIp || srcIp === dstIp) {
+            feedback.className = 'action-feedback error';
+            feedback.textContent = 'Enter two different live Mininet host IPv4 addresses before injecting flow_blackhole.';
+            return;
+          }
+          injectionPayload.host_pair = { src_ip: srcIp, dst_ip: dstIp };
+        }
         const res = await fetch('/api/pipeline/inject', {
           method: 'POST',
           headers: getAuthHeaders(),
-          body: JSON.stringify({ fault_id: faultId })
+          body: JSON.stringify(injectionPayload)
         });
         const data = await res.json();
         if (res.ok) {
@@ -243,11 +268,14 @@
         const data = await res.json();
         if (res.ok && data.success) {
           feedback.className = 'action-feedback success';
-          feedback.textContent = `Lab restored to baseline. Completed ${data.completed_commands?.length || 0} command(s).`;
-          refreshNow();
+          feedback.textContent = `Baseline restored and verified: ${data.completed_commands?.length || 0} command(s); h1⇄h2 connectivity passed.`;
+          await refreshNow();
         } else {
           feedback.className = 'action-feedback error';
-          feedback.textContent = `Lab restore error: ${data.error || 'Commands failed'}`;
+          const failedCommand = data.failed_commands?.[0];
+          const detail = data.error || failedCommand?.stderr || failedCommand?.error || 'Restore or connectivity verification failed';
+          feedback.textContent = `Lab reset incomplete: ${detail}`;
+          await refreshNow();
         }
       } catch (err) {
         feedback.className = 'action-feedback error';
@@ -467,6 +495,7 @@
 
       const isAdvisoryOnly = (run.executable === false) || ev.recommendation_only;
       advisoryBanner.style.display = isAdvisoryOnly ? 'block' : 'none';
+      advisoryBanner.textContent = (ev.intent || ev.proposed_intent || {}).action === 'no_action' ? 'No mutation proposed by AI for this run. Execution requires a verified remediation proposal.' : 'Advisory only - no automated execution for this run.';
 
       // Anomaly & evidence
       const detReason = (detStage?.evidence?.reason) || (detStage?.evidence?.detection_reason) || 'Anomaly observed in telemetry';
@@ -514,8 +543,9 @@
         if (!res.ok) return;
         const data = await res.json();
         const proposals = data.proposals || [];
-        activeProposal = proposals.find(p => p.status === 'pending' || p.status === 'approved') || proposals[0] || null;
+        activeProposal = proposals.find(p => p.proposal_id === currentPipelineRun?.proposal_id) || null;
         renderProposalDetails(activeProposal);
+        renderExecutionControls(currentPipelineRun);
       } catch (err) {
         console.warn('Approvals fetch error:', err);
       }
@@ -560,7 +590,7 @@
       document.getElementById('prop-id-val').textContent = prop.proposal_id || '--';
       document.getElementById('prop-fingerprint-val').textContent = prop.proposal_fingerprint || '--';
       document.getElementById('prop-action-val').textContent = (prop.intent?.action || '--').toUpperCase();
-      document.getElementById('prop-scope-val').textContent = (prop.intent?.action === 'block') ? 'Executable Remediation' : 'Advisory Only';
+      document.getElementById('prop-scope-val').textContent = (['block', 'disable_port', 'remove_flow'].includes(prop.intent?.action) && prop.execution_allowed !== false) ? 'Executable Remediation' : 'Advisory Only';
 
       const isPending = prop.status === 'pending';
       btnApprove.disabled = !isPending;
@@ -589,7 +619,7 @@
         return;
       }
 
-      const isApproved = activeProposal && activeProposal.status === 'approved';
+      const isApproved = activeProposal && activeProposal.proposal_id === run.proposal_id && activeProposal.status === 'approved';
       const isExecutable = run.executable === true;
       const needsAcknowledgement = run.status === 'RECOMMENDATION_ONLY_PENDING_ACK';
       btnAck.disabled = !needsAcknowledgement;
@@ -661,7 +691,7 @@
 
     async function executeApprovedRemediation() {
       if (!requireToken('approver')) return;
-      if (!activeProposal) return;
+      if (!activeProposal || activeProposal.proposal_id !== currentPipelineRun?.proposal_id || activeProposal.status !== 'approved') return;
 
       const feedback = document.getElementById('exec-feedback');
       feedback.style.display = 'block';
@@ -678,25 +708,40 @@
           body: JSON.stringify({})
         });
         const data = await res.json();
-        if (res.ok && data.success) {
-          feedback.className = 'action-feedback success';
-          feedback.textContent = 'Remediation executed successfully!';
+        // The API wraps the decision-gate payload under "result".
+        // Read the executor's actual outcome instead of checking a nonexistent
+        // top-level data.success field (which falsely reported successful runs as failures).
+        const result = data.result || data;
+        const execution = result.execution || {};
+        const execSuccess = res.ok && execution.success === true;
 
-          if (data.audit_record) {
+        if (execSuccess) {
+          feedback.className = 'action-feedback success';
+          feedback.textContent = execution.details || 'Remediation executed successfully!';
+
+          const auditRecord = result.audit_record || data.audit_record;
+          if (auditRecord) {
             document.getElementById('audit-proof-box').style.display = 'flex';
-            document.getElementById('audit-record-id').textContent = data.audit_record.index ?? '0';
-            document.getElementById('audit-current-hash').textContent = data.audit_record.current_hash || '--';
+            document.getElementById('audit-record-id').textContent = auditRecord.index ?? '0';
+            document.getElementById('audit-current-hash').textContent = auditRecord.current_hash || '--';
           }
-          refreshNow();
+          await refreshNow();
         } else {
           feedback.className = 'action-feedback error';
-          feedback.textContent = `Execution failed: ${data.error || 'Rejected by guardrail'}`;
+          const failureReason =
+            data.error ||
+            execution.error ||
+            result.verification?.reason ||
+            result.decision_reason ||
+            (result.decision ? `Decision: ${result.decision}` : `HTTP ${res.status}`);
+          feedback.textContent = `Execution failed: ${failureReason}`;
+          await refreshNow();
         }
       } catch (err) {
         feedback.className = 'action-feedback error';
         feedback.textContent = `Execution request crashed: ${err.message}`;
       } finally {
-        btnExec.disabled = false;
+        renderExecutionControls(currentPipelineRun);
       }
     }
 
@@ -758,6 +803,16 @@
     }
 
     function renderIncidentMonitor(incidents, monitor) {
+      // Place incidents immediately after the timeline to fill the center column.
+      const panel = document.getElementById('panel-incidents');
+      const center = document.querySelector('main.dashboard-grid > .col-center');
+      if (panel && center && panel.parentElement !== center) center.appendChild(panel);
+      // Balance column heights: recovery controls sit under approval rather than
+      // extending the already taller left control column.
+      const restoreButton = document.getElementById('btn-restore-lab');
+      const restoreCard = restoreButton?.closest('.card');
+      const right = document.querySelector('main.dashboard-grid > .col-right');
+      if (restoreCard && right && restoreCard.parentElement !== right) right.appendChild(restoreCard);
       const list = document.getElementById('incident-list');
       const state = document.getElementById('incident-monitor-state');
       const summary = document.getElementById('incident-monitor-summary');
@@ -852,6 +907,62 @@
     }
 
     function renderTopology(telem) {
+      // Ring4 layout is derived from ring4_topo.py; state comes from live telemetry.
+      const container = document.getElementById('topology-canvas');
+      if (!container) return;
+      const topologyPanel = document.getElementById('panel-topology');
+      const dashboardGrid = document.querySelector('main.dashboard-grid');
+      if (topologyPanel && dashboardGrid && topologyPanel.parentElement !== dashboardGrid) {
+        dashboardGrid.insertBefore(topologyPanel, dashboardGrid.firstElementChild);
+      }
+      const switches = telem.switches || {};
+      const sw = id => switches[id] || {};
+      const present = id => Boolean(switches[id]);
+      const state = (id, port) => String(sw(id).stp_port_states?.[String(port)] || 'UNKNOWN').toUpperCase();
+      const color = s => ['FORWARD','FORWARDING'].includes(s) ? '#27d987' :
+        ['BLOCK','BLOCKED'].includes(s) ? '#f6ad3c' :
+        ['DOWN','DISABLED'].includes(s) ? '#f15b64' : '#8996a8';
+      const isStale = !telem.updated_at_utc || (Date.now() - Date.parse(telem.updated_at_utc)) > 30000;
+      const banner = document.getElementById('stale-telemetry-banner');
+      if (banner) banner.style.display = isStale ? 'block' : 'none';
+      const tag = document.getElementById('topo-state-tag');
+      if (tag) { tag.textContent = isStale ? 'STALE' : 'LIVE'; tag.className = 'badge ' + (isStale ? 'stale' : 'ready'); }
+      const loader = document.getElementById('topo-loader');
+      if (loader) loader.style.display = 'none';
+      const node = (x,y,name,sub,active,host=false) => {
+        const icon = host
+          ? `<g transform="translate(${x-68},${y-15})"><rect width="29" height="22" rx="2" fill="#142a40" stroke="#8bd5ff" stroke-width="2"/><rect x="4" y="4" width="21" height="13" fill="#1d6488"/><path d="M14 22v6m-9 0h19" stroke="#8bd5ff" stroke-width="2"/></g>`
+          : `<g transform="translate(${x-70},${y-11})"><rect width="43" height="22" rx="3" fill="#1a3546" stroke="#79d9cf" stroke-width="2"/>${Array.from({length:5},(_,i)=>`<rect x="${5+i*7}" y="7" width="5" height="7" rx="1" fill="#10202d" stroke="#80b9c4"/>`).join('')}<circle cx="37" cy="18" r="2" fill="#27d987"/></g>`;
+        return `<g><rect x="${x-78}" y="${y-29}" width="156" height="58" rx="10" fill="${host?'#192b40':'#123d49'}" stroke="${active?'#27d987':'#8996a8'}" stroke-width="2"/>${icon}<text x="${x+22}" y="${y-4}" text-anchor="middle" fill="#f0f5ff" font-size="18" font-weight="bold">${name}</text><text x="${x}" y="${y+17}" text-anchor="middle" fill="#b6c8d8" font-size="12">${sub}</text></g>`;
+      };
+      const line = (x1,y1,x2,y2,a,ap,b,bp) => {
+        const sa=state(a,ap), sb=state(b,bp);
+        const c = isStale ? '#8996a8' : (['BLOCK','BLOCKED'].includes(sa)||['BLOCK','BLOCKED'].includes(sb) ? '#f6ad3c' : color(sa==='UNKNOWN'?sb:sa));
+        return `<g><path d="M${x1} ${y1} L${x2} ${y2}" stroke="${c}" stroke-width="5" stroke-linecap="round"/><text x="${(x1+x2)/2}" y="${(y1+y2)/2-9}" text-anchor="middle" fill="#e0e8f0" font-size="12">${a}:p${ap} / ${b}:p${bp}</text></g>`;
+      };
+      const flows = Object.entries(switches).flatMap(([id,s]) => (s.flows||[]).filter(f => Number(f.priority)===65001 && Number(f.cookie)===0x504843424c4b).map(f=>id));
+      const faultLabel = flows.length ? 'BLACKHOLE DETECTED ON s' + flows.join(', s') : 'No tagged blackhole flow observed';
+      container.innerHTML = `<svg id="static-topology-svg" class="static-topology" viewBox="0 0 1280 440" role="img" aria-label="Horizontal ring topology with four switches and four hosts">
+      <rect width="1280" height="440" rx="14" fill="#0d1722"/>
+      <text x="640" y="35" text-anchor="middle" fill="#eaf3ff" font-size="22" font-weight="bold">LIVE RING4 TOPOLOGY</text>
+      <text x="640" y="57" text-anchor="middle" fill="${flows.length?'#f15b64':'#aab4c1'}" font-size="13">${faultLabel}</text>
+      ${line(380,180,565,135,'1',3,'2',1)}
+      ${line(380,260,565,305,'1',4,'3',1)}
+      ${line(715,135,900,180,'2',2,'4',3)}
+      ${line(715,305,900,260,'3',2,'4',4)}
+      <path d="M180 135 L270 185 M180 305 L270 255 M1010 185 L1100 135 M1010 255 L1100 305" stroke="#d5a54a" stroke-width="4" fill="none"/>
+      ${node(335,220,'s1','OVS · OF1.3',present('1'))}
+      ${node(640,115,'s2','OVS · OF1.3',present('2'))}
+      ${node(640,325,'s3','OVS · OF1.3',present('3'))}
+      ${node(945,220,'s4','OVS · OF1.3',present('4'))}
+      ${node(125,115,'h1','10.0.0.1 · p1',present('1'),true)}
+      ${node(125,325,'h2','10.0.0.2 · p2',present('1'),true)}
+      ${node(1155,115,'h3','10.0.0.3 · p1',present('4'),true)}
+      ${node(1155,325,'h4','10.0.0.4 · p2',present('4'),true)}
+      <text x="640" y="415" text-anchor="middle" fill="#9eb0c1" font-size="12">Green: forwarding · Amber: blocked · Gray: unknown or stale · Red: detected blackhole</text>
+      </svg>`;
+    }
+    function renderLegacyTopology(telem) {
       const loader = document.getElementById('topo-loader');
       if (loader) loader.style.display = 'none';
       const staleBanner = document.getElementById('stale-telemetry-banner');

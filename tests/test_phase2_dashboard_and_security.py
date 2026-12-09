@@ -194,14 +194,15 @@ def test_api_pipeline_preflight_and_restore_workflow(monkeypatch, tmp_path):
     assert res_restore.status_code == 200
     res_data = res_restore.get_json()
     assert res_data["success"] is True
-    assert len(res_data["completed_commands"]) == 10
-    assert len(executed) == 10
+    assert len(res_data["completed_commands"]) == 12
+    assert len(executed) == 12
+    assert res_data["baseline_connectivity"]["status"] == "passed"
 
     # Faults metadata endpoint
     res_faults = client.get("/api/pipeline/faults")
     assert res_faults.status_code == 200
     faults = res_faults.get_json()["faults"]
-    assert len(faults) == 4
+    assert len(faults) == 5
     assert "mac_flooding" not in {fault["id"] for fault in faults}
     for fault in faults:
         assert "id" in fault
